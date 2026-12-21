@@ -316,20 +316,136 @@ def classify(cfg, key, prompt, candidates):
     return [c for c in candidates if c["id"] in accepted]
 
 
-def score(cfg, key, prompt, items):
-    """Pontua 0-100. O LLM devolve {id, score, ...}; mergeamos no item completo por id."""
+def score(cfg, key, prompt, items, temas=None):
+    """Pontua 0-100. O LLM devolve {id, score, ...}; mergeamos no item completo por id.
+
+    Com `temas` (slugs da campanha), cada item sai também com `tema`: o slug que o modelo
+    escolheu, se for um da lista, ou "" (sem tema). O tema entra NESTA chamada e não numa
+    nova: o modelo já lê a matéria inteira para pontuar, e uma etapa só para etiquetar
+    custaria outra ida ao Gemini por edição. Sem `temas`, o item sai com as chaves de antes."""
     data = "Notícias para avaliar (JSON):\n" + json.dumps(_slim(items, 800), ensure_ascii=False)
     result = gemini_json(cfg, key, cfg["model_score"], prompt, data, expect=list,
                          thinking_budget=0, max_tokens=8192)
     by_id = {c["id"]: c for c in items}
+    validos = set(temas or ())
     scored = []
     for r in result:
         item = by_id.get(r.get("id"))
         if item:
-            scored.append({**item, "score": r.get("score", 0),
-                           "score_justification": r.get("score_justification", ""),
-                           "low_relevance": r.get("low_relevance", False)})
+            novo = {**item, "score": r.get("score", 0),
+                    "score_justification": r.get("score_justification", ""),
+                    "low_relevance": r.get("low_relevance", False)}
+            if validos:
+                bruto = r.get("tema")
+                tema = bruto.strip().lower() if isinstance(bruto, str) else ""
+                novo["tema"] = tema if tema in validos else ""
+            scored.append(novo)
     return sorted(scored, key=lambda x: x.get("score", 0), reverse=True)
+
+
+# --------------------------------------------------------- temas e variedade (PROD-4409)
+# Os dados editoriais da campanha (temas, variedade, histórico) chegam num arquivo que o
+# orchestrator escreve no workdir, como feeds.yaml e publicados.json. O prompt e o HTML
+# continuam no Git; o que muda por campanha é dado.
+def editorial_cfg():
+    """Lê config/editorial.json. NUNCA levanta: ausente, podre ou de forma errada devolve
+    {}, que é o comportamento de antes (sem tema, sem variedade)."""
+    try:
+        doc = json.loads((CONFIG / "editorial.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _slugs(temas):
+    return [t["slug"] for t in (temas or []) if isinstance(t, dict)
+            and isinstance(t.get("slug"), str) and t["slug"].strip()]
+
+
+def secao_temas(temas):
+    """Instrução acrescentada ao score.md quando a campanha tem temas. O modelo escolhe UM
+    slug por notícia, e só isso: penalidade e teto são aplicados depois, pelo código."""
+    linhas = [f'- `{t["slug"]}`: {t.get("descricao") or ""}'.rstrip()
+              for t in (temas or []) if isinstance(t, dict) and t.get("slug")]
+    if not linhas:
+        return ""
+    return ("\n\n## Tema de cada notícia\n\n"
+            "Para cada notícia, acrescente ao objeto de saída o campo \"tema\" com UM dos "
+            "slugs abaixo, o que melhor descreve o assunto principal. Se nenhum couber, use "
+            "\"\". Não invente slug, não traduza e não combine dois. O tema não muda a nota.\n\n"
+            + "\n".join(linhas) + "\n")
+
+
+def _int(valor, padrao):
+    return valor if isinstance(valor, int) and not isinstance(valor, bool) else padrao
+
+
+def aplica_variedade(scored, temas, variedade, historico, pool_size):
+    """Penalidade por tema repetido e teto de notas do mesmo tema, depois da nota do modelo.
+
+    Devolve (pool, relatório). Sem `temas`, devolve os `pool_size` primeiros como antes e
+    relatório None: campanha sem temas roda igual.
+
+    1. Conta em quantas das últimas `janela_edicoes` edições cada tema apareceu (edição, não
+       nota: duas notas do mesmo tema numa edição são uma aparição).
+    2. Tema com `limite_aparicoes` ou mais perde `penalidade` pontos, sem ir abaixo de 0. A
+       nota original fica em `score_modelo`, para o relatório e para quem confere.
+    3. Reordena pela nota ajustada e monta o pool do Escritor com no máximo
+       `max_por_edicao` notas por tema. Como o Escritor só escreve o que está no pool, a
+       edição também sai com no máximo isso. Nota sem tema não entra no teto.
+    4. Se o teto deixar o pool abaixo do piso de blocos (pauta de um tema só), completa com
+       as melhores cortadas e marca `relaxada`: edição com 3 notas do mesmo tema é melhor
+       que edição nenhuma."""
+    if not temas:
+        return scored[:pool_size], None
+    variedade = variedade or {}
+    max_ed = _int(variedade.get("max_por_edicao"), 2)
+    janela = _int(variedade.get("janela_edicoes"), 7)
+    limite = _int(variedade.get("limite_aparicoes"), 2)
+    penalidade = _int(variedade.get("penalidade"), 15)
+
+    recorte = (historico or [])[-janela:] if janela > 0 else []
+    aparicoes = {}
+    for ed in recorte:
+        for t in {t for t in (ed.get("temas") or []) if t}:
+            aparicoes[t] = aparicoes.get(t, 0) + 1
+
+    ajustados, penalizados = [], []
+    for item in scored:
+        tema = item.get("tema") or ""
+        if tema and penalidade > 0 and aparicoes.get(tema, 0) >= limite:
+            de = item.get("score", 0) or 0
+            para = max(0, de - penalidade)
+            item = {**item, "score": para, "score_modelo": de, "penalidade_tema": penalidade}
+            penalizados.append({"id": item.get("id"), "tema": tema, "de": de, "para": para})
+        ajustados.append(item)
+    # sorted é estável: empate de nota mantém a ordem do modelo.
+    ajustados = sorted(ajustados, key=lambda x: x.get("score", 0) or 0, reverse=True)
+
+    pool, cortados, por_tema = [], [], {}
+    for item in ajustados:
+        if len(pool) >= pool_size:
+            break
+        tema = item.get("tema") or ""
+        if tema and por_tema.get(tema, 0) >= max_ed:
+            cortados.append(item)
+            continue
+        pool.append(item)
+        if tema:
+            por_tema[tema] = por_tema.get(tema, 0) + 1
+    relaxada = False
+    while len(pool) < min(MIN_BLOCOS, pool_size) and cortados:
+        pool.append(cortados.pop(0))
+        relaxada = True
+    if relaxada:
+        pool.sort(key=lambda x: x.get("score", 0) or 0, reverse=True)
+
+    rel = {"aparicoes": aparicoes, "penalizados": penalizados,
+           "cortados_pelo_teto": [{"id": c.get("id"), "tema": c.get("tema")} for c in cortados],
+           "relaxada": relaxada,
+           "variedade": {"max_por_edicao": max_ed, "janela_edicoes": janela,
+                         "limite_aparicoes": limite, "penalidade": penalidade}}
+    return pool, rel
 
 
 # O único campo que o Escritor não pode ver. Tirar SÓ o link, em vez de reduzir o pool ao
@@ -456,9 +572,14 @@ def bind_links(content, pool):
         corpo = LINK_MARK_RE.sub(
             lambda m: f'<strong><a href="{href}">{m.group(1)}</a></strong>', corpo, count=1)
         usados.add(sid)
-        blocos.append({"campo": campo, "headline": headline, "corpo": corpo,
-                       "source_id": sid, "source": item.get("source", ""),
-                       "link": link, "titulo_fonte": item.get("title", "")})
+        bloco_ok = {"campo": campo, "headline": headline, "corpo": corpo,
+                    "source_id": sid, "source": item.get("source", ""),
+                    "link": link, "titulo_fonte": item.get("title", "")}
+        if "tema" in item:
+            # Só quando a campanha tem temas: sem eles, a procedência sai com as chaves de
+            # antes, e o índice de publicados lê a ausência como "sem tema".
+            bloco_ok["tema"] = item.get("tema") or ""
+        blocos.append(bloco_ok)
     return blocos, descartes
 
 
@@ -528,7 +649,9 @@ def apply_provenance(content, pool):
             "titulo_substituido": titulo_substituido,
             "itens": [{"campo": BLOCK_FIELDS[i], "source_id": b["source_id"],
                        "source": b["source"], "link": b["link"],
-                       "titulo_fonte": b["titulo_fonte"]} for i, b in enumerate(blocos)],
+                       "titulo_fonte": b["titulo_fonte"],
+                       **({"tema": b["tema"]} if "tema" in b else {})}
+                      for i, b in enumerate(blocos)],
             "descartados": descartes}
     return novo, prov
 
@@ -632,6 +755,14 @@ def validate(content, provenance=None, campos=None):
                  f"{len(blocos)} notícia(s). Sem alinhamento, a chamada iria no item errado.")
 
 
+def _resumo_editorial(temas, variedade):
+    """O que estava em vigor nesta edição, para o estado: lido depois por quem pergunta por
+    que uma nota caiu ou subiu. None quando a campanha não tem temas."""
+    if not temas:
+        return None
+    return {"temas": list(temas), **(variedade or {})}
+
+
 def build_md(content, meta):
     """Front-matter (lido pelo send_zma.py) + corpo legível dos 5 drops."""
     fm = {
@@ -703,9 +834,21 @@ def main():
     if not in_territory:
         sys.exit("Nenhum candidato passou no classificador. Revise a pauta ou amplie a janela.")
 
-    scored = score(gcfg, key, load_prompt("score.md"), in_territory)
-    pool = scored[: gcfg.get("pool_to_writer", 8)]
+    editorial = editorial_cfg()
+    temas = _slugs(editorial.get("temas"))
+    prompt_score = load_prompt("score.md") + secao_temas(editorial.get("temas"))
+    scored = score(gcfg, key, prompt_score, in_territory, temas=temas)
+    pool, variedade = aplica_variedade(scored, temas, editorial.get("variedade"),
+                                       editorial.get("historico_temas"),
+                                       gcfg.get("pool_to_writer", 8))
     print(f"Pontuados: {len(scored)} | enviados ao Escritor: {len(pool)}")
+    if variedade:
+        for p in variedade["penalizados"]:
+            print(f"  TEMA REPETIDO {p['tema']}: {p['de']} -> {p['para']} (id {p['id']})")
+        if variedade["cortados_pelo_teto"]:
+            print(f"  Fora do pool pelo teto por tema: {len(variedade['cortados_pelo_teto'])}")
+        if variedade["relaxada"]:
+            print("  AVISO: pauta concentrada num tema; o pool completou o piso acima do teto")
     top = pool[0]
     print(f"Top score: {top.get('score')} — {top.get('title', '')[:70]}")
 
@@ -746,6 +889,7 @@ def main():
     json_path.write_text(json.dumps(
         {"edition": args.edition, "generated_at": _agora_brt().isoformat(),
          "meta": meta, "content": content, "provenance": provenance,
+         "editorial": _resumo_editorial(temas, variedade),
          "link_check": {k: links[k] for k in ("checked_at", "sem_path", "suspeitos")}
          if links else None}, ensure_ascii=False, indent=2), encoding="utf-8")
     if links:  # relatório completo à parte; o _persist_content leva tudo p/ o GCS

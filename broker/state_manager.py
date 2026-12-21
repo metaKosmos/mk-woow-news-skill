@@ -339,7 +339,9 @@ class StateManager:
                                   "date": data_da_edicao(ed, st),
                                   "campo": item.get("campo", ""),
                                   "source": item.get("source", ""),
-                                  "titulo": item.get("titulo_fonte", "")})
+                                  "titulo": item.get("titulo_fonte", ""),
+                                  # tema da nota (PROD-4409). Edição de antes não tem: "".
+                                  "tema": item.get("tema") or ""})
                 if len(links) > antes:
                     com_link += 1
             # `edicoes` é quantas edições a memória COBRE, não quantas foram consideradas.

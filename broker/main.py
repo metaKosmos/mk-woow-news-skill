@@ -26,8 +26,9 @@ Rotas:
   POST /sources/set   operador — edita as fontes (add|remove|enable|disable|set-url)
   POST /sources/test  operador — baixa os feeds de dentro do broker e devolve o status
   GET  /campanhas     operador — as campanhas e a config de cada uma (5 eixos + memória)
-  POST /campanhas/set operador — edita a campanha (as 11 ops; ver _CURADORIA_OPS)
+  POST /campanhas/set operador — edita a campanha (as ops de _CURADORIA_OPS)
   GET  /campanhas/status operador — raio-X de UMA campanha (?campanha=<slug>)
+  GET  /campanhas/temas  operador — temas por semana, com percentual (?campanha=&semanas=)
   GET  /curadoria     operador — alias de /campanhas (nome da v1.7.0, segue respondendo)
   POST /curadoria/set operador — alias de /campanhas/set
   GET  /publicados    operador — o que já foi enviado numa campanha (a memória da trava)
@@ -251,6 +252,8 @@ def _handlers():
                 return jj(orchestrator.set_curadoria({**payload, "_email": email}))
             if path == "/campanhas/status" and method == "GET":
                 return jj(orchestrator.get_campanha_status(request.args.to_dict()))
+            if path == "/campanhas/temas" and method == "GET":
+                return jj(orchestrator.get_temas_report(request.args.to_dict()))
             if path == "/publicados" and method == "GET":
                 return jj(orchestrator.get_publicados_report(request.args.to_dict()))
             if path == "/admin/publicados/rebuild" and method == "POST":

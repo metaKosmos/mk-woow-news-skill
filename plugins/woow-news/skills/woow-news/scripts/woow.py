@@ -34,6 +34,9 @@ Uso:
   python scripts/woow.py schedule set --time 10:00 --days diario [--until 2026-07-07] [--campanha X]
   python scripts/woow.py schedule on | off [--campanha X]
   python scripts/woow.py schedule auto-send on | off [--campanha X]
+  python scripts/woow.py campanha temas [--add SLUG --descricao "..." | --remover SLUG] [--campanha X]
+  python scripts/woow.py campanha temas --relatorio [--semanas 4] [--campanha X]
+  python scripts/woow.py campanha variedade [--max-por-edicao 2] [--janela 7] [--limite 2] [--penalidade 15]
 """
 import argparse, re, sys
 from collections import Counter
@@ -1178,6 +1181,13 @@ def cmd_campanha_status(a):
 
     fmt = r.get("formato") or {}
     print(f"Formato   : {fmt.get('nome')} — {fmt.get('prompt_write')} + {fmt.get('template')}")
+    temas = r.get("temas") or []
+    print(f"Temas     : {', '.join(t.get('slug', '') for t in temas) if temas else 'nenhum'}")
+    if temas:
+        v = r.get("variedade") or {}
+        print(f"Variedade : até {v.get('max_por_edicao')} por tema na edição · "
+              f"-{v.get('penalidade')} se saiu em {v.get('limite_aparicoes')}+ das últimas "
+              f"{v.get('janela_edicoes')}")
     if r.get("perfil"):
         print(f"Perfil    : {', '.join(f'{k}={v}' for k, v in sorted(r['perfil'].items()))}")
 
@@ -1205,6 +1215,101 @@ def cmd_campanha_status(a):
         print(f"            {STAGE_GLYPH.get(e['stage'], e['stage'])} {e['edition']:28} "
               f"{e.get('subject', '')[:44]}")
     print(f"\nPróxima edição desta campanha: {r.get('edicao_referencia')}")
+
+
+# ------------------------------------------- temas e variedade (PROD-4409, v1.9.0)
+# Toda mudança aqui segue a regra das outras configs da campanha: mostra como está, diz o
+# que vai mudar e só grava com "s". `--sim` pula a pergunta, para quem roda em lote.
+def _confirma_mudanca(a, pergunta):
+    if getattr(a, "sim", False):
+        return True
+    if not _confirma(f"\n{pergunta} [s/N] "):
+        print("Nada mudou.")
+        return False
+    return True
+
+
+def _render_temas(temas):
+    if not temas:
+        print("  (nenhum tema: a campanha roda sem etiqueta, penalidade nem teto por tema)")
+        return
+    for t in temas:
+        print(f"  {t.get('slug'):24} {t.get('descricao') or ''}")
+
+
+def _render_variedade(v):
+    print(f"  no máximo {v.get('max_por_edicao')} nota(s) do mesmo tema por edição")
+    print(f"  tema que saiu em {v.get('limite_aparicoes')} ou mais das últimas "
+          f"{v.get('janela_edicoes')} edições perde {v.get('penalidade')} ponto(s)")
+
+
+def _render_relatorio_temas(r):
+    limite = r.get("limite_pct", 30)
+    print(f"Temas por semana — campanha {r.get('campanha')}  (meta: nenhum tema acima de "
+          f"{limite}% das notas)\n" + "━" * 60)
+    for s_ in (r.get("semanas") or []):
+        print(f"\n{s_['inicio']} a {s_['fim']} · {s_.get('notas', 0)} nota(s) em "
+              f"{s_.get('edicoes', 0)} edição(ões)")
+        if not s_.get("notas"):
+            print("  sem edição enviada")
+            continue
+        for tema, v in (s_.get("temas") or {}).items():
+            marca = "  ⚠ acima de " + f"{limite}%" if tema in (s_.get("acima_do_limite") or []) \
+                else ""
+            print(f"  {tema:24} {v['notas']:3}  {v['pct']:5.1f}%{marca}")
+    print("\n'sem tema' é nota de antes dos temas ou que o modelo não classificou.")
+
+
+def cmd_campanha_temas(a):
+    """Lista, acrescenta ou remove temas da campanha, ou mostra o relatório por semana."""
+    if a.relatorio:
+        _render_relatorio_temas(bc.get_temas(a.campanha, a.semanas))
+        return
+    if a.add and a.remover:
+        sys.exit("Use --add OU --remover, não os dois.")
+    st = bc.get_campanha_status(a.campanha)
+    slug = st.get("campanha") or a.campanha or CAMPANHA_PADRAO
+    print(f"Temas da campanha {slug}:")
+    _render_temas(st.get("temas") or [])
+    if not a.add and not a.remover:
+        return
+    if a.add:
+        if not (a.descricao or "").strip():
+            sys.exit("Tema novo precisa de --descricao: é ela que o modelo lê para escolher.")
+        existe = any(t.get("slug") == a.add for t in (st.get("temas") or []))
+        verbo = "Trocar a descrição de" if existe else "Acrescentar"
+        if not _confirma_mudanca(a, f"{verbo} {a.add!r} ({a.descricao.strip()})?"):
+            return
+        bc.set_campanha("temas", campanha=a.campanha, acao="add", slug=a.add,
+                        descricao=a.descricao)
+    else:
+        if not _confirma_mudanca(a, f"Remover {a.remover!r}? Notas já enviadas mantêm o tema."):
+            return
+        bc.set_campanha("temas", campanha=a.campanha, acao="remover", slug=a.remover)
+    print("\nGravado. Vale a partir da próxima edição gerada:")
+    _render_temas(bc.get_campanha_status(a.campanha).get("temas") or [])
+
+
+def cmd_campanha_variedade(a):
+    """Teto de notas do mesmo tema por edição e penalidade de tema repetido."""
+    campos = {k: v for k, v in (("max_por_edicao", a.max_por_edicao),
+                                ("janela_edicoes", a.janela),
+                                ("limite_aparicoes", a.limite),
+                                ("penalidade", a.penalidade)) if v is not None}
+    st = bc.get_campanha_status(a.campanha)
+    print(f"Variedade da campanha {st.get('campanha') or a.campanha or CAMPANHA_PADRAO}:")
+    _render_variedade(st.get("variedade") or {})
+    if not st.get("temas"):
+        print("  (sem temas na campanha, estes números não se aplicam: veja `campanha temas`)")
+    if not campos:
+        return
+    novo = {**(st.get("variedade") or {}), **campos}
+    print("\nPassa a ser:")
+    _render_variedade(novo)
+    if not _confirma_mudanca(a, "Gravar?"):
+        return
+    bc.set_campanha("variedade", campanha=a.campanha, **campos)
+    print("\nGravado. Vale a partir da próxima edição gerada.")
 
 
 def monta_parser():
@@ -1344,6 +1449,28 @@ def monta_parser():
     mrm = cmpsub.add_parser("remover")
     mrm.add_argument("--campanha", required=True)
     mrm.set_defaults(fn=cmd_curadoria_remover)
+    mte = cmpsub.add_parser("temas", help="lista de temas da campanha e relatório por semana")
+    mte.add_argument("--campanha", default=None, help=_AJ_CAMP)
+    mte.add_argument("--add", default=None, metavar="SLUG",
+                     help="acrescenta (ou redescreve) um tema, ex.: video-ia")
+    mte.add_argument("--descricao", default=None, help="o que entra no tema (o modelo lê)")
+    mte.add_argument("--remover", default=None, metavar="SLUG")
+    mte.add_argument("--relatorio", action="store_true",
+                     help="contagem de temas por semana, com percentual")
+    mte.add_argument("--semanas", type=int, default=None, help="semanas no relatório (4)")
+    mte.add_argument("--sim", action="store_true", help="grava sem perguntar")
+    mte.set_defaults(fn=cmd_campanha_temas)
+    mva = cmpsub.add_parser("variedade", help="teto por tema e penalidade de tema repetido")
+    mva.add_argument("--campanha", default=None, help=_AJ_CAMP)
+    mva.add_argument("--max-por-edicao", type=int, default=None,
+                     help="máximo de notas do mesmo tema numa edição (1 a 5)")
+    mva.add_argument("--janela", type=int, default=None,
+                     help="quantas edições anteriores olhar (0 desliga a penalidade)")
+    mva.add_argument("--limite", type=int, default=None,
+                     help="em quantas dessas edições o tema precisa ter saído para perder pontos")
+    mva.add_argument("--penalidade", type=int, default=None, help="pontos a tirar (0 a 50)")
+    mva.add_argument("--sim", action="store_true", help="grava sem perguntar")
+    mva.set_defaults(fn=cmd_campanha_variedade)
 
     cur = sub.add_parser("curadoria")
     cursub = cur.add_subparsers(dest="curadoria_cmd", required=True)

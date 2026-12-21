@@ -141,6 +141,10 @@ def _popula_workdir(d, edition):
     # Memória do que já saiu, recortada pela campanha e pela janela DESTA edição. Mesmo
     # padrão do feeds.yaml acima: o research lê arquivo, nunca o GCS, e continua puro.
     _write_publicados_json(d / "config" / "publicados.json", _memoria_publicados(edition))
+    # Temas e variedade da campanha (PROD-4409): o generate lê, como lê o publicados.json.
+    (d / "config" / "editorial.json").write_text(
+        json.dumps(_editorial_da_edicao(edition), ensure_ascii=False, indent=2),
+        encoding="utf-8")
     for f in (BROKER_DIR / "templates").glob("*.j2"):
         (d / "templates" / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
     env = secrets_store.get_zma_gemini_env()
@@ -568,6 +572,9 @@ def run_stage(edition, stage, payload):
                                         "image_ready": True, "tokens": usage, "cost": cost,
                                         "preview_url": html_url,
                                         "provenance": prov,
+                                        # temas e variedade em vigor nesta edição; None
+                                        # quando a campanha não tem temas
+                                        "editorial": gerado.get("editorial"),
                                         "link_check": gerado.get("link_check"),
                                         "date": _resolve_edition_date(edition,
                                                                      meta.get("edition_date"))})
@@ -1529,7 +1536,8 @@ def test_sources(payload=None):
 # ficam: gravar derivado dentro do arquivo de edição congela a fonte na primeira escrita.
 CAMPANHAS_KEY = "campanhas.json"
 _CURADORIA_OPS = ("criar", "janela", "titulo", "bloquear", "liberar", "remover",
-                  "fontes", "entrega", "formato", "ativar", "desativar")
+                  "fontes", "entrega", "formato", "ativar", "desativar",
+                  "temas", "variedade")
 TITULO_MODOS = ("relatorio", "on", "off")
 
 
@@ -1605,6 +1613,109 @@ def _perfil_da_campanha(regra):
     validação da lista fechada mora no `_merge_perfil`, que é quem grava."""
     bloco = (regra or {}).get("perfil")
     return dict(bloco) if isinstance(bloco, dict) else {}
+
+
+# ------------------------------------------------ temas e variedade (PROD-4409)
+# Dados editoriais da campanha, no mesmo molde de `fontes` e da curadoria: estado mutável no
+# campanhas.json, editado pelo operador sem redeploy. O prompt (score.md) e o HTML continuam
+# no Git; o que entra aqui é a LISTA que o prompt lê e os NÚMEROS que o código aplica.
+#
+# Sem temas, nada muda: o generate só etiqueta, penaliza e limita quando a lista existe. Os
+# números da variedade têm default (os do pedido do Patrick, 21/12/2026) mas só valem com tema.
+TEMAS_MAX = 30
+TEMA_DESCRICAO_MAX = 200
+VARIEDADE_PADRAO = {"max_por_edicao": 2, "janela_edicoes": 7, "limite_aparicoes": 2,
+                    "penalidade": 15}
+_VARIEDADE_FAIXAS = {"max_por_edicao": (1, 5), "janela_edicoes": (0, 60),
+                     "limite_aparicoes": (1, 60), "penalidade": (0, 50)}
+
+
+def _temas_da_campanha(regra):
+    """Lista de temas, só com entradas de slug válido. Ausente é lista vazia (desligado)."""
+    out = []
+    for t in ((regra or {}).get("temas") or []):
+        if isinstance(t, dict) and isinstance(t.get("slug"), str) \
+                and _SLUG_RE.fullmatch(t["slug"]):
+            out.append({"slug": t["slug"], "descricao": str(t.get("descricao") or ""),
+                        "por": t.get("por", ""), "em": t.get("em", "")})
+    return out
+
+
+def _variedade_da_campanha(regra):
+    """Números da variedade, campo a campo sobre o default. Valor gravado fora da faixa cai
+    no default em vez de derrubar a edição: a recusa acontece na GRAVAÇÃO."""
+    bloco = (regra or {}).get("variedade")
+    out = dict(VARIEDADE_PADRAO)
+    if isinstance(bloco, dict):
+        for campo, (lo, hi) in _VARIEDADE_FAIXAS.items():
+            v = bloco.get(campo)
+            if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
+                out[campo] = v
+    return out
+
+
+def _inteiro_na_faixa(campo, bruto, lo, hi):
+    if isinstance(bruto, bool) or (isinstance(bruto, float) and not bruto.is_integer()):
+        raise EntradaInvalida(f"{campo!r} tem que ser inteiro, não {bruto!r}")
+    try:
+        v = int(bruto)
+    except (TypeError, ValueError, OverflowError):
+        raise EntradaInvalida(f"{campo!r} inválido: {bruto!r} (esperava um inteiro)")
+    if not lo <= v <= hi:
+        raise EntradaInvalida(f"{campo!r} fora de faixa: {v} (use de {lo} a {hi})")
+    return v
+
+
+def _aplica_op_temas(alvo, payload, email, now):
+    acao = (payload.get("acao") or "").strip().lower() if isinstance(payload.get("acao"), str) \
+        else ""
+    bruto = payload.get("slug")
+    if not isinstance(bruto, str) or not _SLUG_RE.fullmatch(bruto.strip().lower()):
+        raise EntradaInvalida(
+            f"slug de tema inválido: {bruto!r} (use minúsculas, números e hífen, até 40; "
+            f"ex.: agentic-commerce)")
+    slug = bruto.strip().lower()
+    temas = [t for t in ((alvo.get("temas") or [])) if isinstance(t, dict)]
+    if acao == "add":
+        desc = payload.get("descricao")
+        if not isinstance(desc, str) or not desc.strip():
+            raise EntradaInvalida(
+                "tema precisa de descrição: é ela que o modelo lê para escolher o tema")
+        desc = " ".join(desc.split())
+        if len(desc) > TEMA_DESCRICAO_MAX:
+            raise EntradaInvalida(f"descrição com {len(desc)} caracteres; o teto é "
+                                  f"{TEMA_DESCRICAO_MAX}")
+        existente = next((t for t in temas if t.get("slug") == slug), None)
+        if existente is None and len(temas) >= TEMAS_MAX:
+            raise EntradaInvalida(f"a campanha já tem {TEMAS_MAX} temas, o teto. Remova um antes.")
+        entrada = {"slug": slug, "descricao": desc, "por": email, "em": now}
+        if existente is not None:
+            temas = [entrada if t.get("slug") == slug else t for t in temas]
+        else:
+            temas.append(entrada)
+    elif acao == "remover":
+        if not any(t.get("slug") == slug for t in temas):
+            raise EntradaInvalida(f"tema {slug!r} não está na lista desta campanha")
+        temas = [t for t in temas if t.get("slug") != slug]
+    else:
+        raise EntradaInvalida(f"acao inválida para temas: {acao!r}. Use add ou remover")
+    alvo["temas"] = temas
+
+
+def _aplica_op_variedade(alvo, payload):
+    atual = dict((alvo.get("variedade") or {})) if isinstance(alvo.get("variedade"), dict) \
+        else {}
+    mudou = False
+    for campo, (lo, hi) in _VARIEDADE_FAIXAS.items():
+        if payload.get(campo) is None:
+            continue
+        atual[campo] = _inteiro_na_faixa(campo, payload[campo], lo, hi)
+        mudou = True
+    if not mudou:
+        raise EntradaInvalida(
+            "informe ao menos um de: max_por_edicao, janela_edicoes, limite_aparicoes, "
+            "penalidade")
+    alvo["variedade"] = atual
 
 
 def _valida_slug(slug):
@@ -1842,6 +1953,10 @@ def set_curadoria(payload):
                     f"{', '.join(sorted(disponiveis))}. Formato novo é PR de dev: o par "
                     f"prompt+template é código com marca dentro.")
             alvo["formato"] = nome
+        elif op == "temas":
+            _aplica_op_temas(alvo, payload, email, now)
+        elif op == "variedade":
+            _aplica_op_variedade(alvo, payload)
         elif op in ("ativar", "desativar"):
             if op == "desativar" and slug == doc["default"]:
                 # `ativa: false` na padrão também bloquearia `create-campaign` do id nu, que
@@ -1959,6 +2074,9 @@ def get_campanha_status(payload=None, sm=None):
         "formato": {"nome": formato, **(_formatos().get(formato) or {})},
         "perfil": _perfil_da_campanha(regra),
         "agenda": agenda,
+        "temas": [{"slug": t["slug"], "descricao": t["descricao"]}
+                  for t in _temas_da_campanha(regra)],
+        "variedade": _variedade_da_campanha(regra),
         "memoria": {"links": len(mem.get("links") or []), "edicoes": mem.get("edicoes", 0)},
         "edicoes": {"total": len(edicoes), "ultimas": ultimas,
                     "custo_brl_ultimas": round(custo, 4)},
@@ -2051,6 +2169,91 @@ def _memoria_publicados(edition, sm=None):
     except Exception as exc:  # noqa: BLE001
         print(f"[publicados] não montei a memória de {edition}: {exc}")
         return vazio
+
+
+def _historico_temas(sm, slug, ate, n):
+    """Temas das últimas `n` edições ENVIADAS da campanha, anteriores a `ate`, mais antiga
+    primeiro. Sai do índice de publicados, a mesma fonte do relatório, então a variedade e o
+    `campanha temas --relatorio` não podem discordar. Nota sem tema (edição de antes desta
+    versão) vira "", que não conta aparição de tema nenhum."""
+    if n <= 0:
+        return []
+    por_ed = {}
+    for e in (sm.get_publicados(slug).get("links") or []):
+        ed = e.get("edition") or ""
+        d = e.get("date") or ""
+        if not ed or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) or d >= ate:
+            continue
+        por_ed.setdefault((d, ed), []).append(e.get("tema") or "")
+    ultimas = sorted(por_ed)[-n:]
+    return [{"edition": ed, "date": d, "temas": por_ed[(d, ed)]} for d, ed in ultimas]
+
+
+def _editorial_da_edicao(edition, sm=None):
+    """O config/editorial.json da edição: temas, variedade e histórico da campanha dela.
+
+    NUNCA levanta, pelo mesmo motivo de `_memoria_publicados`: roda em todo estágio, envio
+    incluído. Falha devolve {}, que o generate lê como campanha sem temas (o de antes)."""
+    try:
+        sm = sm or _sm()
+        st = sm.get_state(edition)
+        slug, regra, _ = _regra(sm, campanha_da_edicao(st, edition))
+        temas = _temas_da_campanha(regra)
+        variedade = _variedade_da_campanha(regra)
+        ate = st.get("date") or _resolve_edition_date(edition)
+        hist = _historico_temas(sm, slug, ate, variedade["janela_edicoes"]) if temas else []
+        return {"campanha": slug,
+                "temas": [{"slug": t["slug"], "descricao": t["descricao"]} for t in temas],
+                "variedade": variedade, "historico_temas": hist}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[editorial] não montei os dados editoriais de {edition}: {exc}")
+        return {}
+
+
+TEMAS_LIMITE_PCT = 30  # a meta do Patrick: nenhum tema acima de 30% das notas
+SEM_TEMA = "sem tema"
+
+
+def get_temas_report(payload=None, sm=None):
+    """Contagem de temas por semana (segunda a domingo), com o percentual de cada um.
+
+    Lê o índice de publicados, que é onde o tema de cada nota enviada fica gravado. `sem
+    tema` aparece na contagem e no percentual, mas nunca em `acima_do_limite`: é ausência de
+    dado (edição de antes desta versão, ou nota que o modelo não classificou), não um tema."""
+    payload = payload or {}
+    sm = sm or _sm()
+    slug, _regra_, _doc = _regra(sm, payload.get("campanha"), estrito=True)
+    bruto = payload.get("semanas")
+    semanas = 4 if bruto in (None, "") else _inteiro_na_faixa("semanas", bruto, 1, 52)
+    hoje = payload.get("hoje") or datetime.now(BRT).strftime("%Y-%m-%d")
+    seg_hoje = datetime.fromisoformat(hoje) - timedelta(days=datetime.fromisoformat(hoje).weekday())
+    inicios = [(seg_hoje - timedelta(weeks=k)).strftime("%Y-%m-%d")
+               for k in range(semanas - 1, -1, -1)]
+    por_semana = {i: {"notas": 0, "edicoes": set(), "temas": {}} for i in inicios}
+    for e in (sm.get_publicados(slug).get("links") or []):
+        d = e.get("date") or ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+            continue
+        dt = datetime.fromisoformat(d)
+        ini = (dt - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")
+        if ini not in por_semana:
+            continue
+        s = por_semana[ini]
+        tema = e.get("tema") or SEM_TEMA
+        s["notas"] += 1
+        s["edicoes"].add(e.get("edition"))
+        s["temas"][tema] = s["temas"].get(tema, 0) + 1
+    out = []
+    for ini in inicios:
+        s = por_semana[ini]
+        fim = (datetime.fromisoformat(ini) + timedelta(days=6)).strftime("%Y-%m-%d")
+        temas = {t: {"notas": n, "pct": round(100.0 * n / s["notas"], 1)}
+                 for t, n in sorted(s["temas"].items(), key=lambda kv: (-kv[1], kv[0]))}
+        acima = [t for t, v in temas.items() if t != SEM_TEMA and v["pct"] > TEMAS_LIMITE_PCT]
+        out.append({"inicio": ini, "fim": fim, "notas": s["notas"],
+                    "edicoes": len(s["edicoes"]), "temas": temas,
+                    "acima_do_limite": acima})
+    return {"campanha": slug, "limite_pct": TEMAS_LIMITE_PCT, "semanas": out}
 
 
 def _valida_dias(bruto):

@@ -49,7 +49,9 @@
     .h3-mobile { font-size: 17px !important; }
   }
 </style>
-</head>
+{# Tema de cada nota, na ordem dos blocos (PROD-4409). Quem lê é o broker/scripts/auditar-temas.sh, no bucket público. #}
+{% if temas %}<meta name="woow:temas" content="{{ temas|join(',') }}">
+{% endif %}</head>
 <body style="margin:0; padding:0; background-color:#F3F3F3;">
 
 <!-- Preheader (texto invisível no inbox) -->

@@ -143,9 +143,14 @@ def render_woow(edition: str, image_url=None, embed_image=False):
     data = json.loads(json_path.read_text(encoding="utf-8"))
     content = data.get("content", data)
 
+    # Tema de cada nota publicada, na ordem dos blocos, para a marca que a auditoria de temas
+    # lê no HTML público. Edição sem temas: lista vazia, e a marca não sai.
+    itens = ((data.get("provenance") or {}).get("itens") or [])
+    temas = [str(i.get("tema") or "") for i in itens] if any("tema" in i for i in itens) else []
     template = jinja_env().get_template(template_do_formato())
     html = template.render(
         content=content,
+        temas=temas,
         imagem_manchete_url=resolve_image(edition, image_url, embed_image),
         unsubscribe_url=UNSUBSCRIBE_TAG,
     )

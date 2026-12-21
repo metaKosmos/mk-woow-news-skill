@@ -110,6 +110,8 @@ continua funcionando e avisa o nome novo).
 | Entrega | `campanha entrega --list-key ... --from-email ...` | o `settings.json`, agora só fallback |
 | Agenda | `campanha agenda --time 09:00 --days util --on` | — |
 | Liga/desliga | `campanha ativar` / `campanha desativar` | — |
+| Temas | `campanha temas --add <slug> --descricao "..."` | — |
+| Variedade | `campanha variedade --max-por-edicao 2 --penalidade 15` | — |
 
 **`campanha status --campanha X` é a tela que responde "por que esta edição saiu assim?"**:
 mostra os seis juntos, com a **origem** de cada campo de entrega, quais fontes de fato entram
@@ -179,6 +181,49 @@ lista do que foi barrado e de quando cada matéria saiu), e a gaveta mostra
 injetar a matéria na mão naquele dia; `curadoria set --janela N` menor, se a janela estiver
 larga demais para o ritmo do setor; `curadoria set --janela 0` para desligar a trava daquela
 campanha, aceitando que a repetição volta.
+
+## Temas e variedade (v1.9.0)
+
+A trava de repetição barra a **mesma matéria**; ela não vê o **mesmo assunto**. Em novembro de
+2026, 16 dos 24 assuntos da Daily Drops foram robôs ou IA comprando, cada um vindo de uma URL
+diferente. Desde a v1.9.0 cada campanha pode ter uma **lista de temas**, e com ela:
+
+- **Cada nota escolhida sai com um tema** da lista. Quem escolhe é o modelo, na mesma chamada
+  que dá a nota (sem custo de chamada extra), lendo o slug e a descrição de cada tema. Tema
+  fora da lista vira "sem tema".
+- **Tema repetido perde pontos.** Tema que saiu em 2 ou mais das últimas 7 edições enviadas
+  perde 15 pontos, depois da nota do modelo. Quem aplica é o código, não o modelo: a conta é
+  sempre a mesma e o estado da edição guarda a nota antes e depois.
+- **Teto por edição.** No máximo 2 notas do mesmo tema chegam ao Escritor, então no máximo 2
+  saem na edição. No dia em que a pauta inteira é de um tema só, o teto completa o piso de 3
+  notas em vez de derrubar a edição, e o log do generate avisa.
+
+**Campanha sem temas roda exatamente como antes.** Os números da variedade só valem quando a
+lista existe.
+
+Comandos (todos de operador; os que mudam algo mostram o estado atual e pedem confirmação, e
+`--sim` grava sem perguntar):
+- `campanha temas [--campanha X]` — a lista de temas.
+- `campanha temas --add <slug> --descricao "..."` — acrescenta, ou troca a descrição de um
+  tema que já existe. Slug em minúsculas com hífen (`agentic-commerce`). A descrição é o que o
+  modelo lê para decidir: escreva a fronteira, não só o nome ("IA que pesquisa, escolhe e
+  paga pelo consumidor; não inclui busca por IA"). Até 30 temas por campanha.
+- `campanha temas --remover <slug>` — tira da lista. Notas já enviadas mantêm o tema gravado.
+- `campanha variedade [--max-por-edicao N] [--janela N] [--limite N] [--penalidade N]` — sem
+  argumento mostra; com argumento muda só o que veio. `--janela 0` ou `--penalidade 0`
+  desligam a penalidade e mantêm o teto.
+- `campanha temas --relatorio [--semanas 4]` — **a conferência da meta**: notas por tema em
+  cada semana (segunda a domingo), com percentual, e o aviso de tema acima de 30%. "sem tema"
+  é nota de antes da v1.9.0 ou que o modelo não classificou, e nunca é acusado.
+
+O tema de cada nota fica gravado na edição e no índice de publicados, que é de onde a
+variedade e o relatório leem: os dois não discordam. O HTML publicado também leva os temas
+(`<meta name="woow:temas">`), e é por ele que `broker/scripts/auditar-temas.sh` confere sem
+login, lendo o bucket público, do mesmo jeito que o `auditar-repeticao.sh`:
+
+```bash
+bash broker/scripts/auditar-temas.sh --todas --desde 2026-12-22
+```
 
 ## Revisão antes do envio
 Com `schedule auto-send off`, o cron faz pesquisa e geração de manhã, para em `ready` e
