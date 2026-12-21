@@ -37,6 +37,7 @@ Uso:
   python scripts/woow.py campanha temas [--add SLUG --descricao "..." | --remover SLUG] [--campanha X]
   python scripts/woow.py campanha temas --relatorio [--semanas 4] [--campanha X]
   python scripts/woow.py campanha variedade [--max-por-edicao 2] [--janela 7] [--limite 2] [--penalidade 15]
+  python scripts/woow.py campanha regras [--add "texto" --pontos 10 | --editar r1 [--texto] [--pontos] | --remover r1]
 """
 import argparse, re, sys
 from collections import Counter
@@ -1188,6 +1189,10 @@ def cmd_campanha_status(a):
         print(f"Variedade : até {v.get('max_por_edicao')} por tema na edição · "
               f"-{v.get('penalidade')} se saiu em {v.get('limite_aparicoes')}+ das últimas "
               f"{v.get('janela_edicoes')}")
+    regras = r.get("regras") or []
+    resumo = ", ".join(f"{x.get('id')} {x.get('pontos'):+d}" for x in regras)
+    print(f"Regras    : {len(regras)} do operador ({resumo})" if regras
+          else "Regras    : só as de fábrica do score.md")
     if r.get("perfil"):
         print(f"Perfil    : {', '.join(f'{k}={v}' for k, v in sorted(r['perfil'].items()))}")
 
@@ -1310,6 +1315,48 @@ def cmd_campanha_variedade(a):
         return
     bc.set_campanha("variedade", campanha=a.campanha, **campos)
     print("\nGravado. Vale a partir da próxima edição gerada.")
+
+
+def _render_regras(regras):
+    if not regras:
+        print("  (nenhuma: valem só as regras de fábrica do score.md)")
+        return
+    for r in regras:
+        quem = f"  — {r.get('por')}, {str(r.get('em') or '')[:10]}" if r.get("por") else ""
+        print(f"  [{r.get('id')}] {r.get('pontos'):+d}  {r.get('texto')}{quem}")
+
+
+def cmd_campanha_regras(a):
+    """Bônus e penalidades do operador, que entram no prompt de pontuação da campanha."""
+    acoes = [x for x in (a.add, a.editar, a.remover) if x]
+    if len(acoes) > 1:
+        sys.exit("Use uma ação por vez: --add, --editar ou --remover.")
+    st = bc.get_campanha_status(a.campanha)
+    print(f"Regras de pontuação da campanha {st.get('campanha') or a.campanha or CAMPANHA_PADRAO}:")
+    _render_regras(st.get("regras") or [])
+    if not acoes:
+        return
+    if a.add:
+        if a.pontos is None:
+            sys.exit("Regra nova precisa de --pontos (ex.: 10 ou -15).")
+        if not _confirma_mudanca(a, f"Acrescentar ({a.pontos:+d}) \"{a.add}\"?"):
+            return
+        bc.set_campanha("regras", campanha=a.campanha, acao="add", texto=a.add, pontos=a.pontos)
+    elif a.editar:
+        if a.texto is None and a.pontos is None:
+            sys.exit("Informe --texto, --pontos ou os dois.")
+        partes = [f"pontos {a.pontos:+d}" if a.pontos is not None else "",
+                  f"texto \"{a.texto}\"" if a.texto is not None else ""]
+        if not _confirma_mudanca(a, f"Mudar {a.editar}: {', '.join(p for p in partes if p)}?"):
+            return
+        bc.set_campanha("regras", campanha=a.campanha, acao="editar", id=a.editar,
+                        texto=a.texto, pontos=a.pontos)
+    else:
+        if not _confirma_mudanca(a, f"Remover {a.remover}?"):
+            return
+        bc.set_campanha("regras", campanha=a.campanha, acao="remover", id=a.remover)
+    print("\nGravado. Vale a partir da próxima edição gerada:")
+    _render_regras(bc.get_campanha_status(a.campanha).get("regras") or [])
 
 
 def monta_parser():
@@ -1471,6 +1518,16 @@ def monta_parser():
     mva.add_argument("--penalidade", type=int, default=None, help="pontos a tirar (0 a 50)")
     mva.add_argument("--sim", action="store_true", help="grava sem perguntar")
     mva.set_defaults(fn=cmd_campanha_variedade)
+    mrg = cmpsub.add_parser("regras", help="bônus e penalidades do operador na pontuação")
+    mrg.add_argument("--campanha", default=None, help=_AJ_CAMP)
+    mrg.add_argument("--add", default=None, metavar="TEXTO",
+                     help="a regra em linguagem natural, ex.: \"marca brasileira de moda\"")
+    mrg.add_argument("--pontos", type=int, default=None, help="de -30 a 30, sem 0")
+    mrg.add_argument("--editar", default=None, metavar="ID", help="ex.: r2")
+    mrg.add_argument("--texto", default=None, help="texto novo (com --editar)")
+    mrg.add_argument("--remover", default=None, metavar="ID")
+    mrg.add_argument("--sim", action="store_true", help="grava sem perguntar")
+    mrg.set_defaults(fn=cmd_campanha_regras)
 
     cur = sub.add_parser("curadoria")
     cursub = cur.add_subparsers(dest="curadoria_cmd", required=True)

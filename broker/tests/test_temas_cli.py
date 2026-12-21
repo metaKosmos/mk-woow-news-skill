@@ -159,3 +159,54 @@ def test_status_mostra_temas_e_variedade(broker):
     out = _roda(woow.cmd_campanha_status, campanha=None)
     assert "Temas" in out and "agentic-commerce" in out
     assert "Variedade" in out
+
+
+# ================================================================ regras (2/3)
+_R = dict(campanha=None, add=None, pontos=None, editar=None, texto=None, remover=None,
+          sim=False)
+
+
+def _com_regras(broker):
+    broker.respostas["/campanhas/status"] = {**STATUS, "regras": [
+        {"id": "r1", "texto": "marca brasileira de moda", "pontos": 10,
+         "por": "patrick@metakosmos.com.br", "em": "2026-12-21T16:00:00-03:00"}]}
+
+
+def test_regras_sem_argumento_lista_com_autor(broker):
+    _com_regras(broker)
+    out = _roda(woow.cmd_campanha_regras, **_R)
+    assert "r1" in out and "+10" in out and "patrick@metakosmos.com.br" in out
+    assert broker.posts() == []
+
+
+def test_regras_add_confirma_e_manda(broker):
+    _com_regras(broker)
+    _roda(woow.cmd_campanha_regras, **{**_R, "add": "só opinião, sem fato novo",
+                                        "pontos": -15})
+    assert broker.posts()[0]["payload"] == {"op": "regras", "acao": "add",
+                                            "texto": "só opinião, sem fato novo",
+                                            "pontos": -15}
+
+
+def test_regras_add_sem_pontos_para_antes(broker):
+    with pytest.raises(SystemExit):
+        _roda(woow.cmd_campanha_regras, **{**_R, "add": "x"})
+    assert broker.posts() == []
+
+
+def test_regras_editar_manda_so_o_que_veio(broker):
+    _com_regras(broker)
+    _roda(woow.cmd_campanha_regras, **{**_R, "editar": "r1", "pontos": 5})
+    assert broker.posts()[0]["payload"] == {"op": "regras", "acao": "editar", "id": "r1",
+                                            "pontos": 5}
+
+
+def test_regras_remover_sem_confirmar_nao_grava(broker):
+    _com_regras(broker)
+    _roda(woow.cmd_campanha_regras, entrada="n", **{**_R, "remover": "r1"})
+    assert broker.posts() == []
+
+
+def test_regras_subcomando_ligado():
+    a = woow.monta_parser().parse_args(["campanha", "regras", "--add", "x", "--pontos", "-5"])
+    assert a.fn is woow.cmd_campanha_regras and a.pontos == -5

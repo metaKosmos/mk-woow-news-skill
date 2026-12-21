@@ -1537,7 +1537,7 @@ def test_sources(payload=None):
 CAMPANHAS_KEY = "campanhas.json"
 _CURADORIA_OPS = ("criar", "janela", "titulo", "bloquear", "liberar", "remover",
                   "fontes", "entrega", "formato", "ativar", "desativar",
-                  "temas", "variedade")
+                  "temas", "variedade", "regras")
 TITULO_MODOS = ("relatorio", "on", "off")
 
 
@@ -1652,6 +1652,86 @@ def _variedade_da_campanha(regra):
             if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
                 out[campo] = v
     return out
+
+
+# Regras de pontuação do operador: texto em linguagem natural mais pontos, que entram no
+# score.md como a seção "Regras desta campanha". Tetos porque o prompt é de todos: uma regra
+# de +80 ou uma lista de 40 regras viram a nota de cabeça para baixo sem ninguém ver de onde.
+REGRAS_MAX = 10
+REGRA_PONTOS_MAX = 30
+REGRA_TEXTO_MAX = 300
+
+
+def _regras_da_campanha(regra):
+    out = []
+    for r in ((regra or {}).get("regras_pontuacao") or []):
+        if not isinstance(r, dict):
+            continue
+        texto, pontos = r.get("texto"), r.get("pontos")
+        if not isinstance(texto, str) or not texto.strip() or isinstance(pontos, bool) \
+                or not isinstance(pontos, int) or not 0 < abs(pontos) <= REGRA_PONTOS_MAX:
+            continue
+        out.append({"id": str(r.get("id") or ""), "texto": texto, "pontos": pontos,
+                    "por": r.get("por", ""), "em": r.get("em", "")})
+    return out
+
+
+def _texto_de_regra(bruto):
+    if not isinstance(bruto, str) or not bruto.strip():
+        raise EntradaInvalida("regra precisa de texto: o que a notícia tem que ter para valer")
+    # Uma linha só: a regra vira item de lista no prompt, e quebra de linha abriria parágrafo
+    # (ou título) novo no meio dele.
+    texto = " ".join(bruto.split())
+    if len(texto) > REGRA_TEXTO_MAX:
+        raise EntradaInvalida(f"regra com {len(texto)} caracteres; o teto é {REGRA_TEXTO_MAX}")
+    return texto
+
+
+def _pontos_de_regra(bruto):
+    if bruto is None:
+        raise EntradaInvalida("regra precisa de pontos (ex.: 10 ou -15)")
+    v = _inteiro_na_faixa("pontos", bruto, -REGRA_PONTOS_MAX, REGRA_PONTOS_MAX)
+    if v == 0:
+        raise EntradaInvalida("pontos 0 não muda nada; para tirar a regra, remova")
+    return v
+
+
+def _aplica_op_regras(alvo, payload, email, now):
+    acao = (payload.get("acao") or "").strip().lower() if isinstance(payload.get("acao"), str) \
+        else ""
+    regras = [r for r in (alvo.get("regras_pontuacao") or []) if isinstance(r, dict)]
+    if acao == "add":
+        if len(regras) >= REGRAS_MAX:
+            raise EntradaInvalida(f"a campanha já tem {REGRAS_MAX} regras, o teto. Remova uma antes.")
+        texto = _texto_de_regra(payload.get("texto"))
+        pontos = _pontos_de_regra(payload.get("pontos"))
+        # O id nunca se reusa: é ele que a edição grava como "regra em vigor", e reusar faria
+        # uma edição antiga parecer ter usado a regra nova. O contador mora na campanha.
+        seq = max([int(alvo.get("regras_seq") or 0)]
+                  + [int(r["id"][1:]) for r in regras
+                     if isinstance(r.get("id"), str) and re.fullmatch(r"r\d+", r["id"])]) + 1
+        regras.append({"id": f"r{seq}", "texto": texto, "pontos": pontos, "por": email,
+                       "em": now})
+        alvo["regras_seq"] = seq
+    elif acao in ("editar", "remover"):
+        rid = payload.get("id")
+        if not any(r.get("id") == rid for r in regras):
+            raise EntradaInvalida(f"regra {rid!r} não existe nesta campanha. Rode: campanha regras")
+        if acao == "remover":
+            regras = [r for r in regras if r.get("id") != rid]
+        else:
+            mudou = {}
+            if payload.get("texto") is not None:
+                mudou["texto"] = _texto_de_regra(payload.get("texto"))
+            if payload.get("pontos") is not None:
+                mudou["pontos"] = _pontos_de_regra(payload.get("pontos"))
+            if not mudou:
+                raise EntradaInvalida("informe o texto novo, os pontos novos ou os dois")
+            regras = [{**r, **mudou, "por": email, "em": now} if r.get("id") == rid else r
+                      for r in regras]
+    else:
+        raise EntradaInvalida(f"acao inválida para regras: {acao!r}. Use add, editar ou remover")
+    alvo["regras_pontuacao"] = regras
 
 
 def _inteiro_na_faixa(campo, bruto, lo, hi):
@@ -1957,6 +2037,8 @@ def set_curadoria(payload):
             _aplica_op_temas(alvo, payload, email, now)
         elif op == "variedade":
             _aplica_op_variedade(alvo, payload)
+        elif op == "regras":
+            _aplica_op_regras(alvo, payload, email, now)
         elif op in ("ativar", "desativar"):
             if op == "desativar" and slug == doc["default"]:
                 # `ativa: false` na padrão também bloquearia `create-campaign` do id nu, que
@@ -2077,6 +2159,7 @@ def get_campanha_status(payload=None, sm=None):
         "temas": [{"slug": t["slug"], "descricao": t["descricao"]}
                   for t in _temas_da_campanha(regra)],
         "variedade": _variedade_da_campanha(regra),
+        "regras": _regras_da_campanha(regra),
         "memoria": {"links": len(mem.get("links") or []), "edicoes": mem.get("edicoes", 0)},
         "edicoes": {"total": len(edicoes), "ultimas": ultimas,
                     "custo_brl_ultimas": round(custo, 4)},
@@ -2204,7 +2287,9 @@ def _editorial_da_edicao(edition, sm=None):
         hist = _historico_temas(sm, slug, ate, variedade["janela_edicoes"]) if temas else []
         return {"campanha": slug,
                 "temas": [{"slug": t["slug"], "descricao": t["descricao"]} for t in temas],
-                "variedade": variedade, "historico_temas": hist}
+                "variedade": variedade, "historico_temas": hist,
+                "regras": [{"id": r["id"], "texto": r["texto"], "pontos": r["pontos"]}
+                           for r in _regras_da_campanha(regra)]}
     except Exception as exc:  # noqa: BLE001
         print(f"[editorial] não montei os dados editoriais de {edition}: {exc}")
         return {}

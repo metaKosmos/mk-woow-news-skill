@@ -112,6 +112,7 @@ continua funcionando e avisa o nome novo).
 | Liga/desliga | `campanha ativar` / `campanha desativar` | — |
 | Temas | `campanha temas --add <slug> --descricao "..."` | — |
 | Variedade | `campanha variedade --max-por-edicao 2 --penalidade 15` | — |
+| Regras de pontuação | `campanha regras --add "..." --pontos 10` | as regras de fábrica do `score.md` |
 
 **`campanha status --campanha X` é a tela que responde "por que esta edição saiu assim?"**:
 mostra os seis juntos, com a **origem** de cada campo de entrega, quais fontes de fato entram
@@ -224,6 +225,31 @@ login, lendo o bucket público, do mesmo jeito que o `auditar-repeticao.sh`:
 ```bash
 bash broker/scripts/auditar-temas.sh --todas --desde 2026-12-22
 ```
+
+## Regras de pontuação da campanha (v1.9.0)
+
+A nota de cada notícia sai do `config/prompts/score.md`, com critérios, bonificações e
+penalizações de fábrica. Esse texto continua no Git: mudar o critério de fábrica é PR de dev.
+O que o operador mantém sozinho são as **regras desta campanha**: bônus e penalidades em
+linguagem natural, com pontos, que entram no fim do prompt como a seção "Regras desta
+campanha", depois das de fábrica.
+
+- `campanha regras` — lista, com id, pontos, quem gravou e quando.
+- `campanha regras --add "notícia de marca brasileira de moda" --pontos 10` — acrescenta.
+  Escreva o que a notícia precisa ter para a regra valer, numa frase.
+- `campanha regras --editar r2 [--texto "..."] [--pontos -10]` — muda só o que vier.
+- `campanha regras --remover r2` — tira. O id não volta a ser usado.
+
+Tetos: até **10 regras** por campanha, de **-30 a +30 pontos** cada (0 não existe: para tirar o
+efeito, remova), até 300 caracteres. Quem aplica a regra é o modelo, como as bonificações de
+fábrica; a nota final continua entre 0 e 100. Cada edição grava as regras que estavam em
+vigor quando foi gerada (campo `editorial.regras` no estado), para responder depois por que
+uma notícia subiu.
+
+**Regra de pontuação não é tema.** "Menos robôs comprando" não se resolve com uma regra de
+-15: a penalidade de tema repetido e o teto por edição (`campanha variedade`) já fazem isso
+no código, contando o que de fato saiu. A regra é para gosto editorial que não depende do
+histórico ("estudo com número do Brasil vale mais").
 
 ## Revisão antes do envio
 Com `schedule auto-send off`, o cron faz pesquisa e geração de manhã, para em `ready` e

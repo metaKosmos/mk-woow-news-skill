@@ -376,6 +376,38 @@ def secao_temas(temas):
             + "\n".join(linhas) + "\n")
 
 
+# Mesmos tetos do broker (orchestrator.REGRA_PONTOS_MAX). Duplicado porque este script roda
+# isolado no workdir; o broker já recusa na gravação, e aqui é só para não confiar no arquivo.
+REGRA_PONTOS_MAX = 30
+
+
+def _regras_validas(regras):
+    out = []
+    for r in (regras or []):
+        if not isinstance(r, dict):
+            continue
+        texto, pontos = r.get("texto"), r.get("pontos")
+        if not isinstance(texto, str) or not texto.strip() or isinstance(pontos, bool) \
+                or not isinstance(pontos, int) or not 0 < abs(pontos) <= REGRA_PONTOS_MAX:
+            continue
+        out.append({"id": str(r.get("id") or ""), "texto": " ".join(texto.split()),
+                    "pontos": pontos})
+    return out
+
+
+def secao_regras(regras):
+    """As regras do operador, acrescentadas ao score.md depois das de fábrica. Quem aplica é
+    o modelo, como as bonificações e penalizações que já estão no prompt."""
+    linhas = [f"- [{r['id']}] {r['pontos']:+d}: {r['texto']}" for r in (regras or [])]
+    if not linhas:
+        return ""
+    return ("\n\n## Regras desta campanha\n\n"
+            "Além das bonificações e penalizações acima, aplique estas, definidas por quem "
+            "opera a campanha. Cada uma soma ou subtrai do score final os pontos indicados, só "
+            "quando a notícia se encaixa na descrição. O score final continua entre 0 e 100.\n\n"
+            + "\n".join(linhas) + "\n")
+
+
 def _int(valor, padrao):
     return valor if isinstance(valor, int) and not isinstance(valor, bool) else padrao
 
@@ -755,12 +787,15 @@ def validate(content, provenance=None, campos=None):
                  f"{len(blocos)} notícia(s). Sem alinhamento, a chamada iria no item errado.")
 
 
-def _resumo_editorial(temas, variedade):
+def _resumo_editorial(temas, variedade, regras=None):
     """O que estava em vigor nesta edição, para o estado: lido depois por quem pergunta por
-    que uma nota caiu ou subiu. None quando a campanha não tem temas."""
-    if not temas:
+    que uma nota caiu ou subiu. None quando a campanha não tem temas nem regras."""
+    if not temas and not regras:
         return None
-    return {"temas": list(temas), **(variedade or {})}
+    out = {"temas": list(temas or []), **(variedade or {})}
+    if regras:
+        out["regras"] = list(regras)
+    return out
 
 
 def build_md(content, meta):
@@ -836,7 +871,9 @@ def main():
 
     editorial = editorial_cfg()
     temas = _slugs(editorial.get("temas"))
-    prompt_score = load_prompt("score.md") + secao_temas(editorial.get("temas"))
+    regras = _regras_validas(editorial.get("regras"))
+    prompt_score = (load_prompt("score.md") + secao_temas(editorial.get("temas"))
+                    + secao_regras(regras))
     scored = score(gcfg, key, prompt_score, in_territory, temas=temas)
     pool, variedade = aplica_variedade(scored, temas, editorial.get("variedade"),
                                        editorial.get("historico_temas"),
@@ -889,7 +926,7 @@ def main():
     json_path.write_text(json.dumps(
         {"edition": args.edition, "generated_at": _agora_brt().isoformat(),
          "meta": meta, "content": content, "provenance": provenance,
-         "editorial": _resumo_editorial(temas, variedade),
+         "editorial": _resumo_editorial(temas, variedade, regras),
          "link_check": {k: links[k] for k in ("checked_at", "sem_path", "suspeitos")}
          if links else None}, ensure_ascii=False, indent=2), encoding="utf-8")
     if links:  # relatório completo à parte; o _persist_content leva tudo p/ o GCS
