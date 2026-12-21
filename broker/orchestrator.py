@@ -1975,7 +1975,9 @@ def subir_catalogo(payload):
         raise EntradaInvalida(f"campanha não encontrada: {slug!r}. Rode: curadoria list")
     itens = _confere_catalogo_estrito(payload.get("catalogo"))
     agora = datetime.now(BRT).isoformat(timespec="seconds")
-    corpo = json.dumps({"itens": itens, "atualizado_por": email, "atualizado_em": agora},
+    # Sem o e-mail de quem subiu: o arquivo é público. O autor fica no `fechamento.por` da
+    # campanha, que é privado.
+    corpo = json.dumps({"itens": itens, "atualizado_em": agora},
                        ensure_ascii=False, indent=2)
     if len(corpo.encode("utf-8")) > CATALOGO_MAX_BYTES:
         raise EntradaInvalida(f"catálogo grande demais: o limite é {CATALOGO_MAX_BYTES} bytes")

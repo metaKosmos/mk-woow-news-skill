@@ -82,7 +82,9 @@ def test_sobe_publica_no_bucket_e_aponta_a_campanha(sm, bucket):
     corpo, ctype, cache = bucket[chave]
     doc = json.loads(corpo)
     assert [i["url"] for i in doc["itens"]] == [i["url"] for i in ITENS]
-    assert doc["atualizado_por"] == PATRICK
+    assert PATRICK not in corpo  # o arquivo é público: e-mail de quem subiu não vai nele
+    assert orchestrator.get_curadoria(sm)["campanhas"][CAMPANHA_PADRAO]["fechamento"]["por"] \
+        == PATRICK
     assert ctype.startswith("application/json")
     assert "no-cache" in cache  # o broker baixa na hora do generate, não pode ler cópia velha
     url = f"https://storage.googleapis.com/{orchestrator.PUBLIC_BUCKET}/{chave}"
