@@ -1400,12 +1400,14 @@ def _confere_catalogo(url, temas_campanha):
             problemas.append("url precisa ser https://")
         if c.get("tipo") not in ("artigo", "mkase"):
             problemas.append("tipo precisa ser artigo ou mkase")
-        if not isinstance(c.get("temas"), list):
-            problemas.append("temas precisa ser lista")
+        if not isinstance(c.get("temas"), list) \
+                or not all(isinstance(t, str) for t in c["temas"]):
+            problemas.append("temas precisa ser lista de textos")
         if problemas:
             fora.append((n, ", ".join(problemas))); continue
         ok += 1
-        for t in c["temas"]:
+        # Mesma normalização do broker (orchestrator._valida_catalogo).
+        for t in (t.strip().lower() for t in c["temas"] if t.strip()):
             if t not in temas_campanha:
                 temas_desconhecidos[t] += 1
     print(f"  {ok} item(ns) válido(s), {len(fora)} fora do contrato")

@@ -162,7 +162,7 @@ class _Resp:
 
 
 def test_carrega_catalogo_ok(monkeypatch):
-    monkeypatch.setattr(orchestrator.urllib.request, "urlopen",
+    monkeypatch.setattr(orchestrator, "_abre_catalogo",
                         lambda req, timeout: _Resp(json.dumps({"itens": CATALOGO}).encode()))
     itens, erro = orchestrator._carrega_catalogo("https://storage.googleapis.com/b/c.json")
     assert len(itens) == 3 and erro == ""
@@ -176,7 +176,7 @@ def test_carrega_catalogo_nunca_levanta(monkeypatch, comportamento, motivo):
         if comportamento == "rede":
             raise OSError("sem rede")
         return _Resp(b"{podre" if comportamento == "podre" else b'{"itens": []}')
-    monkeypatch.setattr(orchestrator.urllib.request, "urlopen", _abre)
+    monkeypatch.setattr(orchestrator, "_abre_catalogo", _abre)
     itens, erro = orchestrator._carrega_catalogo("https://storage.googleapis.com/b/c.json")
     assert itens is None and erro == motivo
 
@@ -224,6 +224,8 @@ def test_ligar_sem_catalogo_e_recusado(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("kw", [dict(catalogo_url="http://x.com/c.json"),
                                 dict(catalogo_url="ftp://x"), dict(titulo=""),
+                                dict(catalogo_url="https://169.254.169.254/x"),
+                                dict(catalogo_url="https://metadata.google.internal/x"),
                                 dict(titulo="x" * 61), dict(utm="utm source=x"),
                                 dict(utm="x" * 301), dict(ligado="sim"), dict()])
 def test_config_invalida_e_recusada(tmp_path, monkeypatch, kw):
@@ -363,7 +365,8 @@ def test_bloco_que_nao_saiu_vai_para_o_health_sem_apagar_a_pesquisa(tmp_path, mo
 
 def test_bloco_desligado_nao_grava_nada(tmp_path, monkeypatch):
     out, st = _roda_generate(tmp_path, monkeypatch, None)
-    assert "fechamento" not in st
+    assert st.get("fechamento") is None
+    assert "fechamento" not in (st.get("health") or {})
 
 
 def test_generate_grava_o_arquivo_do_bloco_no_workdir(tmp_path, monkeypatch):
@@ -405,3 +408,31 @@ def test_render_le_o_bloco_do_json_da_edicao(tmp_path, monkeypatch):
     html = rn.render_woow("e1", image_url="https://img").read_text(encoding="utf-8")
     assert "Leia também na mK" in html and "utm_content=2026-12-22" in html
     assert '<meta name="woow:temas" content="provador-virtual">' in html
+
+
+def test_regerar_com_bloco_desligado_apaga_o_link_anterior(tmp_path, monkeypatch):
+    """Achado da revisão: sem isto, o link da geração anterior ficava no estado e
+    `_links_recentes` o contava como usado sem ele ter ido ao ar."""
+    _, st = _roda_generate(tmp_path, monkeypatch,
+                           {"saiu": True, "url_base": "https://metakosmos.com.br/a"})
+    _, st = _roda_generate(tmp_path, monkeypatch, None)
+    assert st.get("fechamento") is None
+
+
+def test_motivo_velho_sai_do_health_quando_o_bloco_sai(tmp_path, monkeypatch):
+    _, st = _roda_generate(tmp_path, monkeypatch, {"saiu": True, "url_base": "https://a"},
+                           health={"fechamento": "catalogo_inacessivel", "barrados": 1})
+    assert "fechamento" not in st["health"] and st["health"]["barrados"] == 1
+
+
+def test_catalogo_em_host_interno_nem_e_baixado(monkeypatch):
+    monkeypatch.setattr(orchestrator, "_abre_catalogo",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("baixou")))
+    assert orchestrator._carrega_catalogo("https://localhost/c.json") == \
+        (None, "catalogo_url_recusada")
+
+
+def test_redirecionamento_para_host_interno_e_recusado():
+    h = orchestrator._SoRedirecionaParaCatalogoAceitavel()
+    with pytest.raises(orchestrator.urllib.error.URLError):
+        h.redirect_request(None, None, 302, "", {}, "http://169.254.169.254/x")

@@ -410,6 +410,12 @@ def test_relatorio_recorta_pelas_semanas_pedidas(tmp_path, monkeypatch):
     assert [s["inicio"] for s in r["semanas"]] == ["2026-12-07", "2026-12-14"]
 
 
+def test_relatorio_recusa_hoje_invalido(tmp_path, monkeypatch):
+    sm = _local_sm(tmp_path, monkeypatch)
+    with pytest.raises(orchestrator.EntradaInvalida):
+        orchestrator.get_temas_report({"hoje": "ontem"}, sm)
+
+
 @pytest.mark.parametrize("semanas", ["0", "-1", "abc", "53"])
 def test_relatorio_recusa_semanas_invalidas(tmp_path, monkeypatch, semanas):
     sm = _local_sm(tmp_path, monkeypatch)

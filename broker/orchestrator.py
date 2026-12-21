@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -572,16 +574,20 @@ def run_stage(edition, stage, payload):
             prov = gerado.get("provenance") or {}
             html_url, img_url = _publish_edition_html(sm, wd, edition, "news_auto")
             _persist_content(sm, wd, edition)
+            # Sempre gravado, inclusive None: regerar com o bloco desligado tem de apagar o
+            # link da geração anterior, senão `_links_recentes` o conta como usado sem ele ter
+            # ido ao ar. Bloco ligado que não saiu fica no health, onde o painel olha (merge
+            # raso, como o _record_stage_error, para não apagar o que a pesquisa gravou); o
+            # motivo velho sai quando o bloco sai ou é desligado.
             fechamento = gerado.get("fechamento")
-            extra = {}
-            if fechamento is not None:
-                extra["fechamento"] = fechamento
-                if not fechamento.get("saiu"):
-                    # Bloco ligado que não saiu fica no health, onde o painel olha. Merge raso,
-                    # como o _record_stage_error, para não apagar o que a pesquisa gravou.
-                    health = dict(sm.get_state(edition).get("health") or {})
-                    health["fechamento"] = fechamento.get("motivo")
-                    extra["health"] = health
+            extra = {"fechamento": fechamento}
+            health = dict(sm.get_state(edition).get("health") or {})
+            if fechamento is not None and not fechamento.get("saiu"):
+                health["fechamento"] = fechamento.get("motivo")
+                extra["health"] = health
+            elif "fechamento" in health:
+                health.pop("fechamento")
+                extra["health"] = health
             sm.upsert_edition(edition, {**extra, "stage": "ready", "subject": meta.get("subject", ""),
                                         "image_ready": True, "tokens": usage, "cost": cost,
                                         "preview_url": html_url,
@@ -1780,8 +1786,10 @@ def _aplica_op_fechamento(alvo, payload, email, now):
     mudou = False
     if payload.get("catalogo_url") is not None:
         url = payload["catalogo_url"]
-        if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url.strip()):
-            raise EntradaInvalida(f"catalogo_url inválida: {url!r} (precisa ser https://...)")
+        if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url.strip()) \
+                or not _url_de_catalogo_aceitavel(url.strip()):
+            raise EntradaInvalida(f"catalogo_url inválida: {url!r} (precisa ser https:// com "
+                                  f"nome de host público)")
         atual["catalogo_url"] = url.strip()
         mudou = True
     if payload.get("titulo") is not None:
@@ -1827,12 +1835,45 @@ def _valida_catalogo(bruto):
     return ok, len(lista) - len(ok)
 
 
+def _url_de_catalogo_aceitavel(url):
+    """https e host público por nome. A URL é do operador e o broker a baixa de dentro do
+    Cloud Run: IP literal, localhost e o metadata server ficam de fora, inclusive quando
+    chegam por redirecionamento."""
+    try:
+        partes = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (partes.hostname or "").lower()
+    if partes.scheme != "https" or not host:
+        return False
+    if host == "localhost" or host.endswith(".internal") or host.endswith(".local"):
+        return False
+    if re.fullmatch(r"[\d.]+", host) or ":" in host:
+        return False
+    return True
+
+
+class _SoRedirecionaParaCatalogoAceitavel(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _url_de_catalogo_aceitavel(newurl):
+            raise urllib.error.URLError(f"redirecionamento recusado: {newurl[:120]}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _abre_catalogo(req, timeout):
+    """Ponto único de rede do catálogo, trocável no teste."""
+    return urllib.request.build_opener(_SoRedirecionaParaCatalogoAceitavel).open(
+        req, timeout=timeout)
+
+
 def _carrega_catalogo(url):
     """(itens, erro). NUNCA levanta: catálogo fora do ar ou podre faz o bloco não sair, e a
     edição segue. O motivo vai para o health."""
+    if not _url_de_catalogo_aceitavel(url):
+        return None, "catalogo_url_recusada"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "woow-news-broker"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _abre_catalogo(req, timeout=10) as resp:
             corpo = resp.read(CATALOGO_MAX_BYTES + 1)
     except Exception as exc:  # noqa: BLE001
         print(f"[fechamento] catálogo inacessível ({url}): {exc}")
@@ -2480,6 +2521,10 @@ def get_temas_report(payload=None, sm=None):
     bruto = payload.get("semanas")
     semanas = 4 if bruto in (None, "") else _inteiro_na_faixa("semanas", bruto, 1, 52)
     hoje = payload.get("hoje") or datetime.now(BRT).strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(hoje, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise EntradaInvalida(f"'hoje' inválido: {hoje!r} (esperava YYYY-MM-DD)")
     seg_hoje = datetime.fromisoformat(hoje) - timedelta(days=datetime.fromisoformat(hoje).weekday())
     inicios = [(seg_hoje - timedelta(weeks=k)).strftime("%Y-%m-%d")
                for k in range(semanas - 1, -1, -1)]
