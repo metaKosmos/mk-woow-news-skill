@@ -103,6 +103,8 @@ def get_campanhas():                  return _req("GET", "/campanhas")
 def set_campanha(op, **kw):           return _req("POST", "/campanhas/set", {"op": op, **_sem_nulos(kw)})
 def get_campanha_status(campanha=None):
     return _req("GET", "/campanhas/status" + _qs(campanha=campanha))
+def get_temas(campanha=None, semanas=None):
+    return _req("GET", "/campanhas/temas" + _qs(campanha=campanha, semanas=semanas))
 def get_curadoria():                  return get_campanhas()
 def set_curadoria(op, **kw):          return set_campanha(op, **kw)
 def get_publicados(campanha=None, dias=None):

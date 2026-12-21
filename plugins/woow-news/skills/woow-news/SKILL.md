@@ -110,6 +110,10 @@ continua funcionando e avisa o nome novo).
 | Entrega | `campanha entrega --list-key ... --from-email ...` | o `settings.json`, agora só fallback |
 | Agenda | `campanha agenda --time 09:00 --days util --on` | — |
 | Liga/desliga | `campanha ativar` / `campanha desativar` | — |
+| Temas | `campanha temas --add <slug> --descricao "..."` | — |
+| Variedade | `campanha variedade --max-por-edicao 2 --penalidade 15` | — |
+| Regras de pontuação | `campanha regras --add "..." --pontos 10` | as regras de fábrica do `score.md` |
+| Bloco de fechamento | `campanha fechamento --ligar --catalogo URL` | o HTML do bloco (no template) |
 
 **`campanha status --campanha X` é a tela que responde "por que esta edição saiu assim?"**:
 mostra os seis juntos, com a **origem** de cada campo de entrega, quais fontes de fato entram
@@ -179,6 +183,146 @@ lista do que foi barrado e de quando cada matéria saiu), e a gaveta mostra
 injetar a matéria na mão naquele dia; `curadoria set --janela N` menor, se a janela estiver
 larga demais para o ritmo do setor; `curadoria set --janela 0` para desligar a trava daquela
 campanha, aceitando que a repetição volta.
+
+## Temas e variedade (v1.9.0)
+
+A trava de repetição barra a **mesma matéria**; ela não vê o **mesmo assunto**. Em novembro de
+2026, 16 dos 24 assuntos da Daily Drops foram robôs ou IA comprando, cada um vindo de uma URL
+diferente. Desde a v1.9.0 cada campanha pode ter uma **lista de temas**, e com ela:
+
+- **Cada nota escolhida sai com um tema** da lista. Quem escolhe é o modelo, na mesma chamada
+  que dá a nota (sem custo de chamada extra), lendo o slug e a descrição de cada tema. Tema
+  fora da lista vira "sem tema".
+- **Tema repetido perde pontos.** Tema que saiu em 2 ou mais das últimas 7 edições enviadas
+  perde 15 pontos, depois da nota do modelo. Quem aplica é o código, não o modelo: a conta é
+  sempre a mesma e o estado da edição guarda a nota antes e depois.
+- **Teto por edição.** No máximo 2 notas do mesmo tema chegam ao Escritor, então no máximo 2
+  saem na edição. No dia em que a pauta inteira é de um tema só, o teto completa o piso de 3
+  notas em vez de derrubar a edição, e o log do generate avisa.
+
+**Campanha sem temas roda exatamente como antes.** Os números da variedade só valem quando a
+lista existe.
+
+Comandos (todos de operador; os que mudam algo mostram o estado atual e pedem confirmação, e
+`--sim` grava sem perguntar):
+- `campanha temas [--campanha X]` — a lista de temas.
+- `campanha temas --add <slug> --descricao "..."` — acrescenta, ou troca a descrição de um
+  tema que já existe. Slug em minúsculas com hífen (`agentic-commerce`). A descrição é o que o
+  modelo lê para decidir: escreva a fronteira, não só o nome ("IA que pesquisa, escolhe e
+  paga pelo consumidor; não inclui busca por IA"). Até 30 temas por campanha.
+- `campanha temas --remover <slug>` — tira da lista. Notas já enviadas mantêm o tema gravado.
+- `campanha variedade [--max-por-edicao N] [--janela N] [--limite N] [--penalidade N]` — sem
+  argumento mostra; com argumento muda só o que veio. `--janela 0` ou `--penalidade 0`
+  desligam a penalidade e mantêm o teto.
+- `campanha temas --relatorio [--semanas 4]` — **a conferência da meta**: notas por tema em
+  cada semana (segunda a domingo), com percentual, e o aviso de tema acima de 30%. "sem tema"
+  é nota de antes da v1.9.0 ou que o modelo não classificou, e nunca é acusado.
+
+O tema de cada nota fica gravado na edição e no índice de publicados, que é de onde a
+variedade e o relatório leem: os dois não discordam. O HTML publicado também leva os temas
+(`<meta name="woow:temas">`), e é por ele que `broker/scripts/auditar-temas.sh` confere sem
+login, lendo o bucket público, do mesmo jeito que o `auditar-repeticao.sh`:
+
+```bash
+bash broker/scripts/auditar-temas.sh --todas --desde 2026-12-22
+```
+
+## Regras de pontuação da campanha (v1.9.0)
+
+A nota de cada notícia sai do `config/prompts/score.md`, com critérios, bonificações e
+penalizações de fábrica. Esse texto continua no Git: mudar o critério de fábrica é PR de dev.
+O que o operador mantém sozinho são as **regras desta campanha**: bônus e penalidades em
+linguagem natural, com pontos, que entram no fim do prompt como a seção "Regras desta
+campanha", depois das de fábrica.
+
+- `campanha regras` — lista, com id, pontos, quem gravou e quando.
+- `campanha regras --add "notícia de marca brasileira de moda" --pontos 10` — acrescenta.
+  Escreva o que a notícia precisa ter para a regra valer, numa frase.
+- `campanha regras --editar r2 [--texto "..."] [--pontos -10]` — muda só o que vier.
+- `campanha regras --remover r2` — tira. O id não volta a ser usado.
+
+Tetos: até **10 regras** por campanha, de **-30 a +30 pontos** cada (0 não existe: para tirar o
+efeito, remova), até 300 caracteres. Quem aplica a regra é o modelo, como as bonificações de
+fábrica; a nota final continua entre 0 e 100. Cada edição grava as regras que estavam em
+vigor quando foi gerada (campo `editorial.regras` no estado), para responder depois por que
+uma notícia subiu.
+
+**Regra de pontuação não é tema.** "Menos robôs comprando" não se resolve com uma regra de
+-15: a penalidade de tema repetido e o teto por edição (`campanha variedade`) já fazem isso
+no código, contando o que de fato saiu. A regra é para gosto editorial que não depende do
+histórico ("estudo com número do Brasil vale mais").
+
+## Bloco "Leia também na mK" (v1.9.0)
+
+Até a v1.8.x os únicos links do e-mail eram das fontes das notícias, e a Daily Drops levou 8
+visitas ao site da mK em 28 dias. O bloco de fechamento põe **um link da mK** (artigo do blog
+ou mKase) antes do CTA do WhatsApp, do **mesmo tema da manchete**.
+
+Como o link é escolhido, sem chamada de modelo:
+1. O tema da manchete. Se algum item do catálogo tem esse tema, ele vale.
+2. Se não, o tema da nota publicada de maior nota do dia.
+3. Dentro do tema, o primeiro item do catálogo (na ordem em que o time publica) que **não saiu
+   nas últimas 7 edições**.
+4. Sem item do mesmo tema, **o bloco não sai**. Melhor vazio do que forçado.
+
+O link sai com UTM. O padrão é
+`utm_source=newsletter&utm_medium=email&utm_campaign=woow-daily-drops&utm_content={data}`, e
+`{data}` vira a data da edição (`2026-12-22`). O bloco depende dos temas: campanha sem temas
+não tem como casar, e o motivo fica registrado como `edicao_sem_tema`.
+
+Comandos (mostram o estado atual e pedem confirmação; `--sim` grava sem perguntar):
+- `campanha fechamento` — como está: ligado ou não, título, catálogo e UTM.
+- `campanha fechamento --catalogo <URL> --ligar` — aponta o catálogo e liga. Ligar sem
+  catálogo é recusado.
+- `campanha fechamento --desligar` — tira o bloco das próximas edições.
+- `campanha fechamento --titulo "..." --utm "..."` — troca o título (até 60 caracteres) ou o
+  modelo de UTM.
+- `campanha fechamento --conferir [--catalogo <URL>]` — baixa o catálogo e mostra quantos itens
+  valem, quais estão fora do contrato e por quê, e quais temas do catálogo não existem na lista
+  da campanha (item com tema que a campanha não tem nunca é escolhido por ele). Rode antes de
+  ligar e sempre que o time mudar o formato do arquivo.
+
+Quando o bloco está ligado e não sai, o motivo vai para o `health.fechamento` da edição:
+`catalogo_inacessivel`, `catalogo_ilegivel`, `catalogo_vazio`, `catalogo_grande_demais`,
+`edicao_sem_tema`, `sem_tema_no_catalogo` ou `so_links_recentes`. **Catálogo fora do ar nunca
+derruba a edição**: ela sai sem o bloco.
+
+### Contrato do catálogo (o JSON que o time de conteúdo publica)
+
+Um arquivo JSON público, em `https://`. O caminho sugerido é o bucket público da news:
+`https://storage.googleapis.com/mk-woow-news-public/catalogo/leia-tambem.json`.
+
+```json
+{
+  "atualizado_em": "2026-12-21",
+  "itens": [
+    {
+      "titulo": "Provador virtual: o que muda na conversão",
+      "url": "https://metakosmos.com.br/blog/provador-virtual",
+      "tipo": "artigo",
+      "temas": ["provador-virtual", "varejo-moda"]
+    },
+    {
+      "titulo": "mKase: Renner",
+      "url": "https://metakosmos.com.br/mkases/renner",
+      "tipo": "mkase",
+      "temas": ["varejo-moda"]
+    }
+  ]
+}
+```
+
+- `titulo` (texto, obrigatório): o que aparece no e-mail, como link.
+- `url` (texto, obrigatório, `https://`): sem UTM; o broker acrescenta. Query que o link já
+  tenha é mantida.
+- `tipo` (obrigatório): `artigo` ou `mkase`.
+- `temas` (lista, obrigatória): slugs **da lista da campanha** (`campanha temas`). Pode ter
+  mais de um. Tema que a campanha não tem é ignorado.
+- `atualizado_em` é opcional e só informativo. Também vale mandar a lista solta (`[...]`), sem
+  o objeto em volta.
+- A ordem importa: dentro de um tema, o broker pega o primeiro item que não saiu nas últimas 7
+  edições. Ponha no topo o que deve sair primeiro.
+- Item fora do contrato é ignorado (os outros valem). Arquivo com mais de 2 MB é recusado.
 
 ## Revisão antes do envio
 Com `schedule auto-send off`, o cron faz pesquisa e geração de manhã, para em `ready` e

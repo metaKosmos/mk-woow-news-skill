@@ -49,7 +49,9 @@
     .h3-mobile { font-size: 17px !important; }
   }
 </style>
-</head>
+{# Tema de cada nota, na ordem dos blocos (PROD-4409). Quem lê é o broker/scripts/auditar-temas.sh, no bucket público. #}
+{% if temas %}<meta name="woow:temas" content="{{ temas|join(',') }}">
+{% endif %}</head>
 <body style="margin:0; padding:0; background-color:#F3F3F3;">
 
 <!-- Preheader (texto invisível no inbox) -->
@@ -250,6 +252,28 @@
         <tr>
           <td class="px-mobile" style="padding: 8px 40px 48px 40px; font-family:'Helvetica Neue', Helvetica, Arial, sans-serif; font-size:15px; line-height:1.55; color:#1a1a1a;">
             {{ content.sinal_2.corpo | safe }}
+          </td>
+        </tr>
+        {% endif %}
+
+        {% if fechamento and fechamento.saiu %}
+        <!-- ========== LEIA TAMBÉM NA mK (PROD-4409) ==========
+             Título e URL vêm do catálogo público, de fora do broker: escapados aqui porque o
+             autoescape do render está desligado. -->
+        <tr>
+          <td class="px-mobile" style="padding: 8px 40px 40px 40px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:2px solid #000000;">
+              <tr>
+                <td style="padding:20px 0 6px 0; font-family:'Helvetica Neue', Helvetica, Arial, sans-serif; font-size:12px; line-height:1.2; font-weight:800; color:#7C16DB; text-transform:uppercase; letter-spacing:1.5px;">
+                  {{ fechamento.titulo_bloco|e }}
+                </td>
+              </tr>
+              <tr>
+                <td style="padding:0; font-family:'Helvetica Neue', Helvetica, Arial, sans-serif; font-size:17px; line-height:1.35; font-weight:800; color:#000000;">
+                  <a href="{{ fechamento.url|e }}" target="_blank" style="color:#000000; text-decoration:underline;">{{ fechamento.titulo|e }} &rarr;</a>
+                </td>
+              </tr>
+            </table>
           </td>
         </tr>
         {% endif %}

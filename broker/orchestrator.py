@@ -5,13 +5,18 @@ do GCS), injeta os segredos como .envmk equivalente, roda os scripts portados vi
 subprocess, e persiste state + custo + publica HTML/imagem no bucket público.
 """
 import copy
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -141,6 +146,10 @@ def _popula_workdir(d, edition):
     # Memória do que já saiu, recortada pela campanha e pela janela DESTA edição. Mesmo
     # padrão do feeds.yaml acima: o research lê arquivo, nunca o GCS, e continua puro.
     _write_publicados_json(d / "config" / "publicados.json", _memoria_publicados(edition))
+    # Temas e variedade da campanha (PROD-4409): o generate lê, como lê o publicados.json.
+    (d / "config" / "editorial.json").write_text(
+        json.dumps(_editorial_da_edicao(edition), ensure_ascii=False, indent=2),
+        encoding="utf-8")
     for f in (BROKER_DIR / "templates").glob("*.j2"):
         (d / "templates" / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
     env = secrets_store.get_zma_gemini_env()
@@ -546,6 +555,9 @@ def run_stage(edition, stage, payload):
             # território: N", "enviados ao Escritor: N", cada DESCARTADO) não existiam em
             # lugar nenhum: em 02/09 não deu para saber quantos itens o Escritor recebeu no
             # dia em que ele inventou uma notícia.
+            # O catálogo do bloco de fechamento só é baixado aqui, e não no _workdir, que
+            # roda em todo estágio: um envio não pode depender do catálogo estar no ar.
+            _escreve_fechamento(wd, edition, sm)
             print(f"[generate {edition}]\n{_run_script(wd, 'generate_content.py', ['--edition', edition]).strip()}")
             _run_script(wd, "generate_image.py", ["--edition", edition])
             img_ext = next((e for e in ("jpg", "png")
@@ -564,10 +576,27 @@ def run_stage(edition, stage, payload):
             prov = gerado.get("provenance") or {}
             html_url, img_url = _publish_edition_html(sm, wd, edition, "news_auto")
             _persist_content(sm, wd, edition)
-            sm.upsert_edition(edition, {"stage": "ready", "subject": meta.get("subject", ""),
+            # Sempre gravado, inclusive None: regerar com o bloco desligado tem de apagar o
+            # link da geração anterior, senão `_links_recentes` o conta como usado sem ele ter
+            # ido ao ar. Bloco ligado que não saiu fica no health, onde o painel olha (merge
+            # raso, como o _record_stage_error, para não apagar o que a pesquisa gravou); o
+            # motivo velho sai quando o bloco sai ou é desligado.
+            fechamento = gerado.get("fechamento")
+            extra = {"fechamento": fechamento}
+            health = dict(sm.get_state(edition).get("health") or {})
+            if fechamento is not None and not fechamento.get("saiu"):
+                health["fechamento"] = fechamento.get("motivo")
+                extra["health"] = health
+            elif "fechamento" in health:
+                health.pop("fechamento")
+                extra["health"] = health
+            sm.upsert_edition(edition, {**extra, "stage": "ready", "subject": meta.get("subject", ""),
                                         "image_ready": True, "tokens": usage, "cost": cost,
                                         "preview_url": html_url,
                                         "provenance": prov,
+                                        # temas e variedade em vigor nesta edição; None
+                                        # quando a campanha não tem temas
+                                        "editorial": gerado.get("editorial"),
                                         "link_check": gerado.get("link_check"),
                                         "date": _resolve_edition_date(edition,
                                                                      meta.get("edition_date"))})
@@ -576,7 +605,8 @@ def run_stage(edition, stage, payload):
                     "subject": meta.get("subject", ""), "cost_brl": round(cost["total_brl"], 4),
                     "itens": prov.get("publicados"),
                     "descartados": [d.get("motivo") for d in prov.get("descartados") or []],
-                    "links_suspeitos": (gerado.get("link_check") or {}).get("suspeitos") or []}
+                    "links_suspeitos": (gerado.get("link_check") or {}).get("suspeitos") or [],
+                    "fechamento": gerado.get("fechamento")}
 
         if stage == "send":
             st = sm.get_state(edition)
@@ -1529,7 +1559,8 @@ def test_sources(payload=None):
 # ficam: gravar derivado dentro do arquivo de edição congela a fonte na primeira escrita.
 CAMPANHAS_KEY = "campanhas.json"
 _CURADORIA_OPS = ("criar", "janela", "titulo", "bloquear", "liberar", "remover",
-                  "fontes", "entrega", "formato", "ativar", "desativar")
+                  "fontes", "entrega", "formato", "ativar", "desativar",
+                  "temas", "variedade", "regras", "fechamento")
 TITULO_MODOS = ("relatorio", "on", "off")
 
 
@@ -1605,6 +1636,407 @@ def _perfil_da_campanha(regra):
     validação da lista fechada mora no `_merge_perfil`, que é quem grava."""
     bloco = (regra or {}).get("perfil")
     return dict(bloco) if isinstance(bloco, dict) else {}
+
+
+# ------------------------------------------------ temas e variedade (PROD-4409)
+# Dados editoriais da campanha, no mesmo molde de `fontes` e da curadoria: estado mutável no
+# campanhas.json, editado pelo operador sem redeploy. O prompt (score.md) e o HTML continuam
+# no Git; o que entra aqui é a LISTA que o prompt lê e os NÚMEROS que o código aplica.
+#
+# Sem temas, nada muda: o generate só etiqueta, penaliza e limita quando a lista existe. Os
+# números da variedade têm default (os do pedido do Patrick, 21/12/2026) mas só valem com tema.
+TEMAS_MAX = 30
+TEMA_DESCRICAO_MAX = 200
+VARIEDADE_PADRAO = {"max_por_edicao": 2, "janela_edicoes": 7, "limite_aparicoes": 2,
+                    "penalidade": 15}
+_VARIEDADE_FAIXAS = {"max_por_edicao": (1, 5), "janela_edicoes": (0, 60),
+                     "limite_aparicoes": (1, 60), "penalidade": (0, 50)}
+
+
+def _temas_da_campanha(regra):
+    """Lista de temas, só com entradas de slug válido. Ausente é lista vazia (desligado)."""
+    out = []
+    for t in ((regra or {}).get("temas") or []):
+        if isinstance(t, dict) and isinstance(t.get("slug"), str) \
+                and _SLUG_RE.fullmatch(t["slug"]):
+            out.append({"slug": t["slug"], "descricao": str(t.get("descricao") or ""),
+                        "por": t.get("por", ""), "em": t.get("em", "")})
+    return out
+
+
+def _variedade_da_campanha(regra):
+    """Números da variedade, campo a campo sobre o default. Valor gravado fora da faixa cai
+    no default em vez de derrubar a edição: a recusa acontece na GRAVAÇÃO."""
+    bloco = (regra or {}).get("variedade")
+    out = dict(VARIEDADE_PADRAO)
+    if isinstance(bloco, dict):
+        for campo, (lo, hi) in _VARIEDADE_FAIXAS.items():
+            v = bloco.get(campo)
+            if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
+                out[campo] = v
+    return out
+
+
+# Regras de pontuação do operador: texto em linguagem natural mais pontos, que entram no
+# score.md como a seção "Regras desta campanha". Tetos porque o prompt é de todos: uma regra
+# de +80 ou uma lista de 40 regras viram a nota de cabeça para baixo sem ninguém ver de onde.
+REGRAS_MAX = 10
+REGRA_PONTOS_MAX = 30
+REGRA_TEXTO_MAX = 300
+
+
+def _regras_da_campanha(regra):
+    out = []
+    for r in ((regra or {}).get("regras_pontuacao") or []):
+        if not isinstance(r, dict):
+            continue
+        texto, pontos = r.get("texto"), r.get("pontos")
+        if not isinstance(texto, str) or not texto.strip() or isinstance(pontos, bool) \
+                or not isinstance(pontos, int) or not 0 < abs(pontos) <= REGRA_PONTOS_MAX:
+            continue
+        out.append({"id": str(r.get("id") or ""), "texto": texto, "pontos": pontos,
+                    "por": r.get("por", ""), "em": r.get("em", "")})
+    return out
+
+
+def _texto_de_regra(bruto):
+    if not isinstance(bruto, str) or not bruto.strip():
+        raise EntradaInvalida("regra precisa de texto: o que a notícia tem que ter para valer")
+    # Uma linha só: a regra vira item de lista no prompt, e quebra de linha abriria parágrafo
+    # (ou título) novo no meio dele.
+    texto = " ".join(bruto.split())
+    if len(texto) > REGRA_TEXTO_MAX:
+        raise EntradaInvalida(f"regra com {len(texto)} caracteres; o teto é {REGRA_TEXTO_MAX}")
+    return texto
+
+
+def _pontos_de_regra(bruto):
+    if bruto is None:
+        raise EntradaInvalida("regra precisa de pontos (ex.: 10 ou -15)")
+    v = _inteiro_na_faixa("pontos", bruto, -REGRA_PONTOS_MAX, REGRA_PONTOS_MAX)
+    if v == 0:
+        raise EntradaInvalida("pontos 0 não muda nada; para tirar a regra, remova")
+    return v
+
+
+def _aplica_op_regras(alvo, payload, email, now):
+    acao = (payload.get("acao") or "").strip().lower() if isinstance(payload.get("acao"), str) \
+        else ""
+    regras = [r for r in (alvo.get("regras_pontuacao") or []) if isinstance(r, dict)]
+    if acao == "add":
+        if len(regras) >= REGRAS_MAX:
+            raise EntradaInvalida(f"a campanha já tem {REGRAS_MAX} regras, o teto. Remova uma antes.")
+        texto = _texto_de_regra(payload.get("texto"))
+        pontos = _pontos_de_regra(payload.get("pontos"))
+        # O id nunca se reusa: é ele que a edição grava como "regra em vigor", e reusar faria
+        # uma edição antiga parecer ter usado a regra nova. O contador mora na campanha.
+        seq = max([int(alvo.get("regras_seq") or 0)]
+                  + [int(r["id"][1:]) for r in regras
+                     if isinstance(r.get("id"), str) and re.fullmatch(r"r\d+", r["id"])]) + 1
+        regras.append({"id": f"r{seq}", "texto": texto, "pontos": pontos, "por": email,
+                       "em": now})
+        alvo["regras_seq"] = seq
+    elif acao in ("editar", "remover"):
+        rid = payload.get("id")
+        if not any(r.get("id") == rid for r in regras):
+            raise EntradaInvalida(f"regra {rid!r} não existe nesta campanha. Rode: campanha regras")
+        if acao == "remover":
+            regras = [r for r in regras if r.get("id") != rid]
+        else:
+            mudou = {}
+            if payload.get("texto") is not None:
+                mudou["texto"] = _texto_de_regra(payload.get("texto"))
+            if payload.get("pontos") is not None:
+                mudou["pontos"] = _pontos_de_regra(payload.get("pontos"))
+            if not mudou:
+                raise EntradaInvalida("informe o texto novo, os pontos novos ou os dois")
+            regras = [{**r, **mudou, "por": email, "em": now} if r.get("id") == rid else r
+                      for r in regras]
+    else:
+        raise EntradaInvalida(f"acao inválida para regras: {acao!r}. Use add, editar ou remover")
+    alvo["regras_pontuacao"] = regras
+
+
+# Bloco de fechamento "Leia também na mK" (pedido 2 do Patrick). O link sai de um catálogo
+# JSON público que o time de conteúdo publica; o contrato está na SKILL.md. Desligado por
+# padrão: ligar exige a URL do catálogo.
+FECHAMENTO_PADRAO = {
+    "ligado": False, "titulo": "Leia também na mK", "catalogo_url": "",
+    "utm": ("utm_source=newsletter&utm_medium=email&utm_campaign=woow-daily-drops"
+            "&utm_content={data}"),
+}
+FECHAMENTO_JANELA_EDICOES = 7      # o mesmo link não volta antes de 7 edições
+CATALOGO_TIPOS = ("artigo", "mkase")
+CATALOGO_MAX_BYTES = 2_000_000
+_UTM_RE = re.compile(r"[A-Za-z0-9_.~%{}=&+-]{1,300}")
+
+
+def _fechamento_da_campanha(regra):
+    bloco = (regra or {}).get("fechamento")
+    out = dict(FECHAMENTO_PADRAO)
+    if isinstance(bloco, dict):
+        for k in FECHAMENTO_PADRAO:
+            v = bloco.get(k)
+            if isinstance(v, type(FECHAMENTO_PADRAO[k])):
+                out[k] = v
+        out["por"], out["em"] = bloco.get("por", ""), bloco.get("em", "")
+    return out
+
+
+def _aplica_op_fechamento(alvo, payload, email, now):
+    atual = _fechamento_da_campanha(alvo)
+    mudou = False
+    if payload.get("catalogo_url") is not None:
+        url = payload["catalogo_url"]
+        if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url.strip()) \
+                or not _url_de_catalogo_aceitavel(url.strip()):
+            raise EntradaInvalida(f"catalogo_url inválida: {url!r} (precisa ser https:// com "
+                                  f"nome de host público)")
+        atual["catalogo_url"] = url.strip()
+        mudou = True
+    if payload.get("titulo") is not None:
+        t = payload["titulo"]
+        if not isinstance(t, str) or not t.strip() or len(t.strip()) > 60:
+            raise EntradaInvalida("título do bloco precisa ter de 1 a 60 caracteres")
+        atual["titulo"] = " ".join(t.split())
+        mudou = True
+    if payload.get("utm") is not None:
+        u = payload["utm"]
+        if not isinstance(u, str) or not _UTM_RE.fullmatch(u.strip()):
+            raise EntradaInvalida(
+                f"modelo de UTM inválido: {u!r} (parâmetros de query sem espaço, até 300; "
+                f"{{data}} vira a data da edição)")
+        atual["utm"] = u.strip()
+        mudou = True
+    if payload.get("ligado") is not None:
+        if not isinstance(payload["ligado"], bool):
+            raise EntradaInvalida(f"'ligado' tem que ser true ou false, não {payload['ligado']!r}")
+        atual["ligado"] = payload["ligado"]
+        mudou = True
+    if not mudou:
+        raise EntradaInvalida("informe ao menos um de: ligado, catalogo_url, titulo, utm")
+    if atual["ligado"] and not atual["catalogo_url"]:
+        raise EntradaInvalida("para ligar o bloco, informe antes a URL do catálogo")
+    alvo["fechamento"] = {k: atual[k] for k in FECHAMENTO_PADRAO} | {"por": email, "em": now}
+
+
+def _valida_catalogo(bruto):
+    """Itens do catálogo que cumprem o contrato, e quantos foram descartados. Aceita a lista
+    solta ou {"itens": [...]}. Item fora do contrato sai calado da escolha e conta aqui."""
+    lista = bruto.get("itens") if isinstance(bruto, dict) else bruto
+    if not isinstance(lista, list):
+        return [], 0
+    ok = []
+    for c in lista:
+        if (isinstance(c, dict) and isinstance(c.get("titulo"), str) and c["titulo"].strip()
+                and isinstance(c.get("url"), str) and c["url"].startswith("https://")
+                and c.get("tipo") in CATALOGO_TIPOS and isinstance(c.get("temas"), list)
+                and all(isinstance(t, str) for t in c["temas"])):
+            ok.append({"titulo": c["titulo"].strip(), "tipo": c["tipo"], "url": c["url"],
+                       "temas": [t.strip().lower() for t in c["temas"] if t.strip()]})
+    return ok, len(lista) - len(ok)
+
+
+def _url_de_catalogo_aceitavel(url):
+    """https e host público por nome. A URL é do operador e o broker a baixa de dentro do
+    Cloud Run: IP literal, localhost e o metadata server ficam de fora, inclusive quando
+    chegam por redirecionamento."""
+    try:
+        partes = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (partes.hostname or "").lower().rstrip(".")
+    if partes.scheme != "https" or not host:
+        return False
+    if host == "localhost" or host.endswith(".internal") or host.endswith(".local"):
+        return False
+    if re.fullmatch(r"[\d.]+", host) or ":" in host:
+        return False
+    return True
+
+
+def _resolve_host(host):
+    """IPs do host pelo DNS. Ponto único, trocável no teste."""
+    return [info[4][0] for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+
+
+def _host_resolve_publico(url):
+    """True se TODO IP do host é público (is_global). O filtro por nome não basta: um domínio
+    qualquer pode apontar para 169.254.169.254 ou para a rede interna. Levanta OSError quando
+    o DNS falha, para o chamador separar "não existe" de "recusado"."""
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    ips = _resolve_host(host)
+    if not ips:
+        return False
+    for ip in ips:
+        try:
+            if not ipaddress.ip_address(ip.split("%")[0]).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+class _SoRedirecionaParaCatalogoAceitavel(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            publico = _url_de_catalogo_aceitavel(newurl) and _host_resolve_publico(newurl)
+        except OSError:
+            publico = False
+        if not publico:
+            raise urllib.error.URLError(f"redirecionamento recusado: {newurl[:120]}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _abre_catalogo(req, timeout):
+    """Ponto único de rede do catálogo, trocável no teste."""
+    return urllib.request.build_opener(_SoRedirecionaParaCatalogoAceitavel).open(
+        req, timeout=timeout)
+
+
+def _carrega_catalogo(url):
+    """(itens, erro). NUNCA levanta: catálogo fora do ar ou podre faz o bloco não sair, e a
+    edição segue. O motivo vai para o health."""
+    if not _url_de_catalogo_aceitavel(url):
+        return None, "catalogo_url_recusada"
+    try:
+        if not _host_resolve_publico(url):
+            return None, "catalogo_url_recusada"
+    except OSError as exc:
+        print(f"[fechamento] catálogo inacessível ({url}): {exc}")
+        return None, "catalogo_inacessivel"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "woow-news-broker"})
+        with _abre_catalogo(req, timeout=10) as resp:
+            corpo = resp.read(CATALOGO_MAX_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] catálogo inacessível ({url}): {exc}")
+        return None, "catalogo_inacessivel"
+    if len(corpo) > CATALOGO_MAX_BYTES:
+        return None, "catalogo_grande_demais"
+    try:
+        doc = json.loads(corpo.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None, "catalogo_ilegivel"
+    itens, descartados = _valida_catalogo(doc)
+    if descartados:
+        print(f"[fechamento] {descartados} item(ns) do catálogo fora do contrato, ignorados")
+    if not itens:
+        return None, "catalogo_vazio"
+    return itens, ""
+
+
+def _links_recentes(sm, slug, ate, n):
+    """URLs (sem UTM) que o bloco já usou nas últimas `n` edições da campanha antes de `ate`,
+    prontas ou enviadas. Lê o estado de cada uma: são no máximo `n` leituras."""
+    linhas = [l for l in (sm.get_queue().get("editions") or [])
+              if (l.get("campanha") or CAMPANHA_PADRAO) == slug
+              and l.get("stage") in ("ready", "sent")
+              and re.fullmatch(r"\d{4}-\d{2}-\d{2}", l.get("date") or "")
+              and l["date"] < ate]
+    linhas.sort(key=lambda l: (l["date"], l.get("edition") or ""))
+    out = []
+    for l in linhas[-n:]:
+        f = sm.get_state(l["edition"]).get("fechamento") or {}
+        if f.get("saiu") and f.get("url_base"):
+            out.append(f["url_base"])
+    return out
+
+
+def _fechamento_da_edicao(edition, sm=None):
+    """O config/fechamento.json do generate. Desligado devolve {"ligado": False} sem baixar
+    nada. NUNCA levanta."""
+    try:
+        sm = sm or _sm()
+        st = sm.get_state(edition)
+        slug, regra, _ = _regra(sm, campanha_da_edicao(st, edition))
+        cfg = _fechamento_da_campanha(regra)
+        if not cfg["ligado"] or not cfg["catalogo_url"]:
+            return {"ligado": False}
+        data = st.get("date") or _resolve_edition_date(edition)
+        itens, erro = _carrega_catalogo(cfg["catalogo_url"])
+        return {"ligado": True, "titulo": cfg["titulo"], "utm": cfg["utm"], "data": data,
+                "catalogo": itens, "erro": erro,
+                "links_recentes": _links_recentes(sm, slug, data, FECHAMENTO_JANELA_EDICOES)}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] não montei o bloco de {edition}: {exc}")
+        return {"ligado": False}
+
+
+def _escreve_fechamento(wd, edition, sm):
+    """Grava o config/fechamento.json. Falha aqui não pode custar a edição: sem o arquivo, o
+    generate lê o bloco como desligado."""
+    try:
+        destino = wd / "config" / "fechamento.json"
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(json.dumps(_fechamento_da_edicao(edition, sm), ensure_ascii=False),
+                           encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] não gravei o arquivo do bloco de {edition}: {exc}")
+
+
+def _inteiro_na_faixa(campo, bruto, lo, hi):
+    if isinstance(bruto, bool) or (isinstance(bruto, float) and not bruto.is_integer()):
+        raise EntradaInvalida(f"{campo!r} tem que ser inteiro, não {bruto!r}")
+    try:
+        v = int(bruto)
+    except (TypeError, ValueError, OverflowError):
+        raise EntradaInvalida(f"{campo!r} inválido: {bruto!r} (esperava um inteiro)")
+    if not lo <= v <= hi:
+        raise EntradaInvalida(f"{campo!r} fora de faixa: {v} (use de {lo} a {hi})")
+    return v
+
+
+def _aplica_op_temas(alvo, payload, email, now):
+    acao = (payload.get("acao") or "").strip().lower() if isinstance(payload.get("acao"), str) \
+        else ""
+    bruto = payload.get("slug")
+    if not isinstance(bruto, str) or not _SLUG_RE.fullmatch(bruto.strip().lower()):
+        raise EntradaInvalida(
+            f"slug de tema inválido: {bruto!r} (use minúsculas, números e hífen, até 40; "
+            f"ex.: agentic-commerce)")
+    slug = bruto.strip().lower()
+    temas = [t for t in ((alvo.get("temas") or [])) if isinstance(t, dict)]
+    if acao == "add":
+        desc = payload.get("descricao")
+        if not isinstance(desc, str) or not desc.strip():
+            raise EntradaInvalida(
+                "tema precisa de descrição: é ela que o modelo lê para escolher o tema")
+        desc = " ".join(desc.split())
+        if len(desc) > TEMA_DESCRICAO_MAX:
+            raise EntradaInvalida(f"descrição com {len(desc)} caracteres; o teto é "
+                                  f"{TEMA_DESCRICAO_MAX}")
+        existente = next((t for t in temas if t.get("slug") == slug), None)
+        if existente is None and len(temas) >= TEMAS_MAX:
+            raise EntradaInvalida(f"a campanha já tem {TEMAS_MAX} temas, o teto. Remova um antes.")
+        entrada = {"slug": slug, "descricao": desc, "por": email, "em": now}
+        if existente is not None:
+            temas = [entrada if t.get("slug") == slug else t for t in temas]
+        else:
+            temas.append(entrada)
+    elif acao == "remover":
+        if not any(t.get("slug") == slug for t in temas):
+            raise EntradaInvalida(f"tema {slug!r} não está na lista desta campanha")
+        temas = [t for t in temas if t.get("slug") != slug]
+    else:
+        raise EntradaInvalida(f"acao inválida para temas: {acao!r}. Use add ou remover")
+    alvo["temas"] = temas
+
+
+def _aplica_op_variedade(alvo, payload):
+    atual = dict((alvo.get("variedade") or {})) if isinstance(alvo.get("variedade"), dict) \
+        else {}
+    mudou = False
+    for campo, (lo, hi) in _VARIEDADE_FAIXAS.items():
+        if payload.get(campo) is None:
+            continue
+        atual[campo] = _inteiro_na_faixa(campo, payload[campo], lo, hi)
+        mudou = True
+    if not mudou:
+        raise EntradaInvalida(
+            "informe ao menos um de: max_por_edicao, janela_edicoes, limite_aparicoes, "
+            "penalidade")
+    alvo["variedade"] = atual
 
 
 def _valida_slug(slug):
@@ -1842,6 +2274,14 @@ def set_curadoria(payload):
                     f"{', '.join(sorted(disponiveis))}. Formato novo é PR de dev: o par "
                     f"prompt+template é código com marca dentro.")
             alvo["formato"] = nome
+        elif op == "temas":
+            _aplica_op_temas(alvo, payload, email, now)
+        elif op == "variedade":
+            _aplica_op_variedade(alvo, payload)
+        elif op == "regras":
+            _aplica_op_regras(alvo, payload, email, now)
+        elif op == "fechamento":
+            _aplica_op_fechamento(alvo, payload, email, now)
         elif op in ("ativar", "desativar"):
             if op == "desativar" and slug == doc["default"]:
                 # `ativa: false` na padrão também bloquearia `create-campaign` do id nu, que
@@ -1959,6 +2399,11 @@ def get_campanha_status(payload=None, sm=None):
         "formato": {"nome": formato, **(_formatos().get(formato) or {})},
         "perfil": _perfil_da_campanha(regra),
         "agenda": agenda,
+        "temas": [{"slug": t["slug"], "descricao": t["descricao"]}
+                  for t in _temas_da_campanha(regra)],
+        "variedade": _variedade_da_campanha(regra),
+        "regras": _regras_da_campanha(regra),
+        "fechamento": _fechamento_da_campanha(regra),
         "memoria": {"links": len(mem.get("links") or []), "edicoes": mem.get("edicoes", 0)},
         "edicoes": {"total": len(edicoes), "ultimas": ultimas,
                     "custo_brl_ultimas": round(custo, 4)},
@@ -2051,6 +2496,97 @@ def _memoria_publicados(edition, sm=None):
     except Exception as exc:  # noqa: BLE001
         print(f"[publicados] não montei a memória de {edition}: {exc}")
         return vazio
+
+
+def _historico_temas(sm, slug, ate, n):
+    """Temas das últimas `n` edições ENVIADAS da campanha, anteriores a `ate`, mais antiga
+    primeiro. Sai do índice de publicados, a mesma fonte do relatório, então a variedade e o
+    `campanha temas --relatorio` não podem discordar. Nota sem tema (edição de antes desta
+    versão) vira "", que não conta aparição de tema nenhum."""
+    if n <= 0:
+        return []
+    por_ed = {}
+    for e in (sm.get_publicados(slug).get("links") or []):
+        ed = e.get("edition") or ""
+        d = e.get("date") or ""
+        if not ed or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) or d >= ate:
+            continue
+        por_ed.setdefault((d, ed), []).append(e.get("tema") or "")
+    ultimas = sorted(por_ed)[-n:]
+    return [{"edition": ed, "date": d, "temas": por_ed[(d, ed)]} for d, ed in ultimas]
+
+
+def _editorial_da_edicao(edition, sm=None):
+    """O config/editorial.json da edição: temas, variedade e histórico da campanha dela.
+
+    NUNCA levanta, pelo mesmo motivo de `_memoria_publicados`: roda em todo estágio, envio
+    incluído. Falha devolve {}, que o generate lê como campanha sem temas (o de antes)."""
+    try:
+        sm = sm or _sm()
+        st = sm.get_state(edition)
+        slug, regra, _ = _regra(sm, campanha_da_edicao(st, edition))
+        temas = _temas_da_campanha(regra)
+        variedade = _variedade_da_campanha(regra)
+        ate = st.get("date") or _resolve_edition_date(edition)
+        hist = _historico_temas(sm, slug, ate, variedade["janela_edicoes"]) if temas else []
+        return {"campanha": slug,
+                "temas": [{"slug": t["slug"], "descricao": t["descricao"]} for t in temas],
+                "variedade": variedade, "historico_temas": hist,
+                "regras": [{"id": r["id"], "texto": r["texto"], "pontos": r["pontos"]}
+                           for r in _regras_da_campanha(regra)]}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[editorial] não montei os dados editoriais de {edition}: {exc}")
+        return {}
+
+
+TEMAS_LIMITE_PCT = 30  # a meta do Patrick: nenhum tema acima de 30% das notas
+SEM_TEMA = "sem tema"
+
+
+def get_temas_report(payload=None, sm=None):
+    """Contagem de temas por semana (segunda a domingo), com o percentual de cada um.
+
+    Lê o índice de publicados, que é onde o tema de cada nota enviada fica gravado. `sem
+    tema` aparece na contagem e no percentual, mas nunca em `acima_do_limite`: é ausência de
+    dado (edição de antes desta versão, ou nota que o modelo não classificou), não um tema."""
+    payload = payload or {}
+    sm = sm or _sm()
+    slug, _regra_, _doc = _regra(sm, payload.get("campanha"), estrito=True)
+    bruto = payload.get("semanas")
+    semanas = 4 if bruto in (None, "") else _inteiro_na_faixa("semanas", bruto, 1, 52)
+    hoje = payload.get("hoje") or datetime.now(BRT).strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(hoje, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise EntradaInvalida(f"'hoje' inválido: {hoje!r} (esperava YYYY-MM-DD)")
+    seg_hoje = datetime.fromisoformat(hoje) - timedelta(days=datetime.fromisoformat(hoje).weekday())
+    inicios = [(seg_hoje - timedelta(weeks=k)).strftime("%Y-%m-%d")
+               for k in range(semanas - 1, -1, -1)]
+    por_semana = {i: {"notas": 0, "edicoes": set(), "temas": {}} for i in inicios}
+    for e in (sm.get_publicados(slug).get("links") or []):
+        d = e.get("date") or ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+            continue
+        dt = datetime.fromisoformat(d)
+        ini = (dt - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")
+        if ini not in por_semana:
+            continue
+        s = por_semana[ini]
+        tema = e.get("tema") or SEM_TEMA
+        s["notas"] += 1
+        s["edicoes"].add(e.get("edition"))
+        s["temas"][tema] = s["temas"].get(tema, 0) + 1
+    out = []
+    for ini in inicios:
+        s = por_semana[ini]
+        fim = (datetime.fromisoformat(ini) + timedelta(days=6)).strftime("%Y-%m-%d")
+        temas = {t: {"notas": n, "pct": round(100.0 * n / s["notas"], 1)}
+                 for t, n in sorted(s["temas"].items(), key=lambda kv: (-kv[1], kv[0]))}
+        acima = [t for t, v in temas.items() if t != SEM_TEMA and v["pct"] > TEMAS_LIMITE_PCT]
+        out.append({"inicio": ini, "fim": fim, "notas": s["notas"],
+                    "edicoes": len(s["edicoes"]), "temas": temas,
+                    "acima_do_limite": acima})
+    return {"campanha": slug, "limite_pct": TEMAS_LIMITE_PCT, "semanas": out}
 
 
 def _valida_dias(bruto):
