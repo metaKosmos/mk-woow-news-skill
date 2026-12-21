@@ -5,10 +5,12 @@ do GCS), injeta os segredos como .envmk equivalente, roda os scripts portados vi
 subprocess, e persiste state + custo + publica HTML/imagem no bucket público.
 """
 import copy
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1843,7 +1845,7 @@ def _url_de_catalogo_aceitavel(url):
         partes = urllib.parse.urlsplit(url)
     except ValueError:
         return False
-    host = (partes.hostname or "").lower()
+    host = (partes.hostname or "").lower().rstrip(".")
     if partes.scheme != "https" or not host:
         return False
     if host == "localhost" or host.endswith(".internal") or host.endswith(".local"):
@@ -1853,9 +1855,35 @@ def _url_de_catalogo_aceitavel(url):
     return True
 
 
+def _resolve_host(host):
+    """IPs do host pelo DNS. Ponto único, trocável no teste."""
+    return [info[4][0] for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
+
+
+def _host_resolve_publico(url):
+    """True se TODO IP do host é público (is_global). O filtro por nome não basta: um domínio
+    qualquer pode apontar para 169.254.169.254 ou para a rede interna. Levanta OSError quando
+    o DNS falha, para o chamador separar "não existe" de "recusado"."""
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    ips = _resolve_host(host)
+    if not ips:
+        return False
+    for ip in ips:
+        try:
+            if not ipaddress.ip_address(ip.split("%")[0]).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 class _SoRedirecionaParaCatalogoAceitavel(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _url_de_catalogo_aceitavel(newurl):
+        try:
+            publico = _url_de_catalogo_aceitavel(newurl) and _host_resolve_publico(newurl)
+        except OSError:
+            publico = False
+        if not publico:
             raise urllib.error.URLError(f"redirecionamento recusado: {newurl[:120]}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -1871,6 +1899,12 @@ def _carrega_catalogo(url):
     edição segue. O motivo vai para o health."""
     if not _url_de_catalogo_aceitavel(url):
         return None, "catalogo_url_recusada"
+    try:
+        if not _host_resolve_publico(url):
+            return None, "catalogo_url_recusada"
+    except OSError as exc:
+        print(f"[fechamento] catálogo inacessível ({url}): {exc}")
+        return None, "catalogo_inacessivel"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "woow-news-broker"})
         with _abre_catalogo(req, timeout=10) as resp:

@@ -436,3 +436,44 @@ def test_redirecionamento_para_host_interno_e_recusado():
     h = orchestrator._SoRedirecionaParaCatalogoAceitavel()
     with pytest.raises(orchestrator.urllib.error.URLError):
         h.redirect_request(None, None, 302, "", {}, "http://169.254.169.254/x")
+
+
+# ================================================== host que resolve para IP interno
+# Achado da revisão de segurança: o filtro por nome deixava passar um domínio público cujo
+# DNS aponta para 169.254.169.254 (metadata do Cloud Run) ou para a rede interna.
+@pytest.fixture(autouse=True)
+def _dns_publico(monkeypatch):
+    """Nenhum teste deste arquivo vai ao DNS de verdade: todo host resolve para IP público,
+    salvo quando o teste troca."""
+    monkeypatch.setattr(orchestrator, "_resolve_host", lambda host: ["142.250.79.16"])
+
+
+@pytest.mark.parametrize("ip", ["169.254.169.254", "10.0.0.7", "127.0.0.1", "::1",
+                                "fd00::1", "0.0.0.0"])
+def test_nome_publico_que_resolve_para_ip_interno_nem_e_baixado(monkeypatch, ip):
+    monkeypatch.setattr(orchestrator, "_resolve_host", lambda host: ["142.250.79.16", ip])
+    monkeypatch.setattr(orchestrator, "_abre_catalogo",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("baixou")))
+    assert orchestrator._carrega_catalogo("https://catalogo.exemplo.com/c.json") == \
+        (None, "catalogo_url_recusada")
+
+
+def test_host_que_nao_resolve_e_inacessivel_nao_recusado(monkeypatch):
+    def _falha(host):
+        raise OSError("nxdomain")
+    monkeypatch.setattr(orchestrator, "_resolve_host", _falha)
+    assert orchestrator._carrega_catalogo("https://nao-existe.exemplo.com/c.json") == \
+        (None, "catalogo_inacessivel")
+
+
+def test_redirecionamento_para_nome_que_resolve_interno_e_recusado(monkeypatch):
+    monkeypatch.setattr(orchestrator, "_resolve_host", lambda host: ["169.254.169.254"])
+    h = orchestrator._SoRedirecionaParaCatalogoAceitavel()
+    with pytest.raises(orchestrator.urllib.error.URLError):
+        h.redirect_request(None, None, 302, "", {}, "https://parece-publico.exemplo.com/x")
+
+
+@pytest.mark.parametrize("url", ["https://localhost./c.json",
+                                 "https://metadata.google.internal./c.json"])
+def test_ponto_final_no_host_nao_contorna_o_filtro(url):
+    assert not orchestrator._url_de_catalogo_aceitavel(url)
