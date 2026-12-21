@@ -97,9 +97,9 @@ if [ "$todas" -eq 0 ] && [ ${#edicoes_arg[@]} -eq 0 ]; then
   uso; exit 2
 fi
 
-ACUM="$(mktemp -t audtemas-acum)" || { echo "não consegui criar temp" >&2; exit 1; }
-LISTAGEM="$(mktemp -t audtemas-list)" || { echo "não consegui criar temp" >&2; exit 1; }
-PYREL="$(mktemp -t audtemas-rel)" || { echo "não consegui criar temp" >&2; exit 1; }
+ACUM="$(mktemp "${TMPDIR:-/tmp}/audtemas-acum.XXXXXX")" || { echo "não consegui criar temp" >&2; exit 1; }
+LISTAGEM="$(mktemp "${TMPDIR:-/tmp}/audtemas-list.XXXXXX")" || { echo "não consegui criar temp" >&2; exit 1; }
+PYREL="$(mktemp "${TMPDIR:-/tmp}/audtemas-rel.XXXXXX")" || { echo "não consegui criar temp" >&2; exit 1; }
 trap 'rm -f "$ACUM" "$LISTAGEM" "$PYREL"' EXIT
 
 edicoes=()
