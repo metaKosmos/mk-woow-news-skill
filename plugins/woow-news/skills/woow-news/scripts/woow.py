@@ -38,6 +38,7 @@ Uso:
   python scripts/woow.py campanha temas --relatorio [--semanas 4] [--campanha X]
   python scripts/woow.py campanha variedade [--max-por-edicao 2] [--janela 7] [--limite 2] [--penalidade 15]
   python scripts/woow.py campanha regras [--add "texto" --pontos 10 | --editar r1 [--texto] [--pontos] | --remover r1]
+  python scripts/woow.py campanha fechamento [--ligar|--desligar] [--catalogo URL] [--titulo "..."] [--utm "..."] [--conferir]
 """
 import argparse, re, sys
 from collections import Counter
@@ -1193,6 +1194,9 @@ def cmd_campanha_status(a):
     resumo = ", ".join(f"{x.get('id')} {x.get('pontos'):+d}" for x in regras)
     print(f"Regras    : {len(regras)} do operador ({resumo})" if regras
           else "Regras    : só as de fábrica do score.md")
+    fe = r.get("fechamento") or {}
+    print(f"Fechamento: {'ligado' if fe.get('ligado') else 'desligado'}"
+          + (f" · {fe.get('catalogo_url')}" if fe.get("catalogo_url") else ""))
     if r.get("perfil"):
         print(f"Perfil    : {', '.join(f'{k}={v}' for k, v in sorted(r['perfil'].items()))}")
 
@@ -1357,6 +1361,93 @@ def cmd_campanha_regras(a):
         bc.set_campanha("regras", campanha=a.campanha, acao="remover", id=a.remover)
     print("\nGravado. Vale a partir da próxima edição gerada:")
     _render_regras(bc.get_campanha_status(a.campanha).get("regras") or [])
+
+
+def _render_fechamento(f):
+    estado = "LIGADO" if f.get("ligado") else "desligado"
+    print(f"  {estado} · título \"{f.get('titulo')}\"")
+    print(f"  catálogo: {f.get('catalogo_url') or '(nenhum)'}")
+    print(f"  UTM: {f.get('utm')}   ({{data}} vira a data da edição)")
+
+
+def _baixa_json(url):
+    import json, urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "woow-news-cli"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read(2_000_001).decode("utf-8"))
+
+
+def _confere_catalogo(url, temas_campanha):
+    """Mesmo contrato que o broker aplica (orchestrator._valida_catalogo), para o time que
+    publica o JSON ver o que fica de fora ANTES de ligar o bloco."""
+    try:
+        doc = _baixa_json(url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ✗ não consegui ler o catálogo: {exc}")
+        return
+    lista = doc.get("itens") if isinstance(doc, dict) else doc
+    if not isinstance(lista, list):
+        print("  ✗ o JSON não tem lista de itens (esperado {\"itens\": [...]} ou [...])")
+        return
+    ok, fora, temas_desconhecidos = 0, [], Counter()
+    for n, c in enumerate(lista, 1):
+        problemas = []
+        if not isinstance(c, dict):
+            fora.append((n, "não é objeto")); continue
+        if not (isinstance(c.get("titulo"), str) and c["titulo"].strip()):
+            problemas.append("sem titulo")
+        if not (isinstance(c.get("url"), str) and c["url"].startswith("https://")):
+            problemas.append("url precisa ser https://")
+        if c.get("tipo") not in ("artigo", "mkase"):
+            problemas.append("tipo precisa ser artigo ou mkase")
+        if not isinstance(c.get("temas"), list):
+            problemas.append("temas precisa ser lista")
+        if problemas:
+            fora.append((n, ", ".join(problemas))); continue
+        ok += 1
+        for t in c["temas"]:
+            if t not in temas_campanha:
+                temas_desconhecidos[t] += 1
+    print(f"  {ok} item(ns) válido(s), {len(fora)} fora do contrato")
+    for n, motivo in fora[:10]:
+        print(f"    item {n}: {motivo}")
+    if temas_desconhecidos:
+        print("  temas que não estão na lista da campanha (o item nunca vai casar por eles):")
+        for t, q in temas_desconhecidos.most_common():
+            print(f"    {t} ({q} item(ns))")
+
+
+def cmd_campanha_fechamento(a):
+    """Bloco "Leia também na mK": liga, desliga, aponta o catálogo, título e UTM."""
+    if a.ligar and a.desligar:
+        sys.exit("Use --ligar OU --desligar, não os dois.")
+    st = bc.get_campanha_status(a.campanha)
+    f = st.get("fechamento") or {}
+    print(f"Bloco de fechamento da campanha {st.get('campanha') or a.campanha or CAMPANHA_PADRAO}:")
+    _render_fechamento(f)
+    if a.conferir:
+        url = a.catalogo or f.get("catalogo_url")
+        if not url:
+            sys.exit("Sem catálogo para conferir: passe --catalogo URL.")
+        print(f"\nConferindo {url}")
+        _confere_catalogo(url, {t.get("slug") for t in (st.get("temas") or [])})
+        return
+    campos = {}
+    if a.ligar:
+        campos["ligado"] = True
+    if a.desligar:
+        campos["ligado"] = False
+    for chave, valor in (("catalogo_url", a.catalogo), ("titulo", a.titulo), ("utm", a.utm)):
+        if valor is not None:
+            campos[chave] = valor
+    if not campos:
+        return
+    print("\nPassa a ser:")
+    _render_fechamento({**f, **campos})
+    if not _confirma_mudanca(a, "Gravar?"):
+        return
+    bc.set_campanha("fechamento", campanha=a.campanha, **campos)
+    print("\nGravado. Vale a partir da próxima edição gerada.")
 
 
 def monta_parser():
@@ -1528,6 +1619,18 @@ def monta_parser():
     mrg.add_argument("--remover", default=None, metavar="ID")
     mrg.add_argument("--sim", action="store_true", help="grava sem perguntar")
     mrg.set_defaults(fn=cmd_campanha_regras)
+    mfe = cmpsub.add_parser("fechamento", help="bloco \"Leia também na mK\" antes do CTA")
+    mfe.add_argument("--campanha", default=None, help=_AJ_CAMP)
+    mfe.add_argument("--ligar", action="store_true")
+    mfe.add_argument("--desligar", action="store_true")
+    mfe.add_argument("--catalogo", default=None, metavar="URL",
+                     help="JSON público com os links (https)")
+    mfe.add_argument("--titulo", default=None, help="título do bloco (até 60)")
+    mfe.add_argument("--utm", default=None, help="parâmetros de UTM; {data} vira a data")
+    mfe.add_argument("--conferir", action="store_true",
+                     help="baixa o catálogo e mostra o que está fora do contrato")
+    mfe.add_argument("--sim", action="store_true", help="grava sem perguntar")
+    mfe.set_defaults(fn=cmd_campanha_fechamento)
 
     cur = sub.add_parser("curadoria")
     cursub = cur.add_subparsers(dest="curadoria_cmd", required=True)

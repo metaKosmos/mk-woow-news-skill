@@ -787,6 +787,73 @@ def validate(content, provenance=None, campos=None):
                  f"{len(blocos)} notícia(s). Sem alinhamento, a chamada iria no item errado.")
 
 
+# ------------------------------------------- bloco de fechamento (PROD-4409, 3/3)
+def fechamento_cfg():
+    """Lê config/fechamento.json, que o orchestrator escreve só no generate (é ele quem baixa
+    o catálogo). NUNCA levanta: ausente ou podre é bloco desligado."""
+    try:
+        doc = json.loads((CONFIG / "fechamento.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _com_utm(url, utm, data):
+    """Acrescenta os parâmetros do modelo de UTM à query que o link já tem. `{data}` vira a
+    data da edição. Parâmetro de mesmo nome que já estava no link é substituído."""
+    partes = urllib.parse.urlsplit(url)
+    extra = urllib.parse.parse_qsl((utm or "").replace("{data}", data or ""),
+                                   keep_blank_values=True)
+    nomes = {k for k, _ in extra}
+    atual = [(k, v) for k, v in urllib.parse.parse_qsl(partes.query, keep_blank_values=True)
+             if k not in nomes]
+    return urllib.parse.urlunsplit(partes._replace(query=urllib.parse.urlencode(atual + extra)))
+
+
+def escolhe_fechamento(fech, provenance, pool):
+    """Escolhe o link do bloco "Leia também na mK", sem chamada de modelo.
+
+    None quando o bloco está desligado (nada a registrar). Senão, {"saiu": True, ...} com o
+    link, ou {"saiu": False, "motivo": ...}, que vai para o estado e o health da edição.
+
+    Ordem: tema da manchete; se nenhum item do catálogo tem esse tema, o tema da nota
+    publicada de maior score. Dentro do tema, o primeiro item do catálogo (na ordem em que o
+    time publica) que não saiu em edição recente. Sem igualdade de tema, não sai: melhor
+    vazio do que forçado."""
+    if not isinstance(fech, dict) or not fech.get("ligado"):
+        return None
+    catalogo = fech.get("catalogo")
+    if catalogo is None:
+        return {"saiu": False, "motivo": fech.get("erro") or "catalogo_ausente"}
+    if not catalogo:
+        return {"saiu": False, "motivo": "catalogo_vazio"}
+    itens = (provenance or {}).get("itens") or []
+    if not any(i.get("tema") for i in itens):
+        return {"saiu": False, "motivo": "edicao_sem_tema"}
+    score_por_id = {c.get("id"): c.get("score", 0) or 0 for c in (pool or [])}
+    candidatos = []
+    if itens[0].get("tema"):
+        candidatos.append(("manchete", itens[0]["tema"]))
+    com_tema = [i for i in itens if i.get("tema")]
+    maior = max(com_tema, key=lambda i: score_por_id.get(i.get("source_id"), 0))
+    if not candidatos or maior["tema"] != candidatos[0][1]:
+        candidatos.append(("maior_score", maior["tema"]))
+    recentes = set(fech.get("links_recentes") or [])
+    so_recentes = False
+    for origem, tema in candidatos:
+        do_tema = [c for c in catalogo if tema in (c.get("temas") or [])]
+        livres = [c for c in do_tema if c.get("url") not in recentes]
+        if livres:
+            c = livres[0]
+            return {"saiu": True, "titulo_bloco": fech.get("titulo") or "Leia também na mK",
+                    "titulo": c.get("titulo", ""), "tipo": c.get("tipo", ""),
+                    "url_base": c.get("url", ""), "tema": tema, "origem": origem,
+                    "url": _com_utm(c.get("url", ""), fech.get("utm"), fech.get("data"))}
+        so_recentes = so_recentes or bool(do_tema)
+    return {"saiu": False, "motivo": "so_links_recentes" if so_recentes
+            else "sem_tema_no_catalogo"}
+
+
 def _resumo_editorial(temas, variedade, regras=None):
     """O que estava em vigor nesta edição, para o estado: lido depois por quem pergunta por
     que uma nota caiu ou subiu. None quando a campanha não tem temas nem regras."""
@@ -903,6 +970,11 @@ def main():
         for s in links["suspeitos"]:
             print(f"  ATENÇÃO {s['campo']}: {s['motivo']} ({s['status']}) {s['link']}")
 
+    fechamento = escolhe_fechamento(fechamento_cfg(), provenance, pool)
+    if fechamento:
+        print(f"Leia também: {fechamento.get('titulo') if fechamento['saiu'] else 'não saiu'}"
+              f" ({fechamento.get('tema') or fechamento.get('motivo')})")
+
     deliv = nl_cfg["delivery"]
     meta = {
         "subject": content["titulo_edicao"],
@@ -927,6 +999,7 @@ def main():
         {"edition": args.edition, "generated_at": _agora_brt().isoformat(),
          "meta": meta, "content": content, "provenance": provenance,
          "editorial": _resumo_editorial(temas, variedade, regras),
+         "fechamento": fechamento,
          "link_check": {k: links[k] for k in ("checked_at", "sem_path", "suspeitos")}
          if links else None}, ensure_ascii=False, indent=2), encoding="utf-8")
     if links:  # relatório completo à parte; o _persist_content leva tudo p/ o GCS

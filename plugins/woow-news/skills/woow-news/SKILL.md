@@ -113,6 +113,7 @@ continua funcionando e avisa o nome novo).
 | Temas | `campanha temas --add <slug> --descricao "..."` | — |
 | Variedade | `campanha variedade --max-por-edicao 2 --penalidade 15` | — |
 | Regras de pontuação | `campanha regras --add "..." --pontos 10` | as regras de fábrica do `score.md` |
+| Bloco de fechamento | `campanha fechamento --ligar --catalogo URL` | o HTML do bloco (no template) |
 
 **`campanha status --campanha X` é a tela que responde "por que esta edição saiu assim?"**:
 mostra os seis juntos, com a **origem** de cada campo de entrega, quais fontes de fato entram
@@ -250,6 +251,78 @@ uma notícia subiu.
 -15: a penalidade de tema repetido e o teto por edição (`campanha variedade`) já fazem isso
 no código, contando o que de fato saiu. A regra é para gosto editorial que não depende do
 histórico ("estudo com número do Brasil vale mais").
+
+## Bloco "Leia também na mK" (v1.9.0)
+
+Até a v1.8.x os únicos links do e-mail eram das fontes das notícias, e a Daily Drops levou 8
+visitas ao site da mK em 28 dias. O bloco de fechamento põe **um link da mK** (artigo do blog
+ou mKase) antes do CTA do WhatsApp, do **mesmo tema da manchete**.
+
+Como o link é escolhido, sem chamada de modelo:
+1. O tema da manchete. Se algum item do catálogo tem esse tema, ele vale.
+2. Se não, o tema da nota publicada de maior nota do dia.
+3. Dentro do tema, o primeiro item do catálogo (na ordem em que o time publica) que **não saiu
+   nas últimas 7 edições**.
+4. Sem item do mesmo tema, **o bloco não sai**. Melhor vazio do que forçado.
+
+O link sai com UTM. O padrão é
+`utm_source=newsletter&utm_medium=email&utm_campaign=woow-daily-drops&utm_content={data}`, e
+`{data}` vira a data da edição (`2026-12-22`). O bloco depende dos temas: campanha sem temas
+não tem como casar, e o motivo fica registrado como `edicao_sem_tema`.
+
+Comandos (mostram o estado atual e pedem confirmação; `--sim` grava sem perguntar):
+- `campanha fechamento` — como está: ligado ou não, título, catálogo e UTM.
+- `campanha fechamento --catalogo <URL> --ligar` — aponta o catálogo e liga. Ligar sem
+  catálogo é recusado.
+- `campanha fechamento --desligar` — tira o bloco das próximas edições.
+- `campanha fechamento --titulo "..." --utm "..."` — troca o título (até 60 caracteres) ou o
+  modelo de UTM.
+- `campanha fechamento --conferir [--catalogo <URL>]` — baixa o catálogo e mostra quantos itens
+  valem, quais estão fora do contrato e por quê, e quais temas do catálogo não existem na lista
+  da campanha (item com tema que a campanha não tem nunca é escolhido por ele). Rode antes de
+  ligar e sempre que o time mudar o formato do arquivo.
+
+Quando o bloco está ligado e não sai, o motivo vai para o `health.fechamento` da edição:
+`catalogo_inacessivel`, `catalogo_ilegivel`, `catalogo_vazio`, `catalogo_grande_demais`,
+`edicao_sem_tema`, `sem_tema_no_catalogo` ou `so_links_recentes`. **Catálogo fora do ar nunca
+derruba a edição**: ela sai sem o bloco.
+
+### Contrato do catálogo (o JSON que o time de conteúdo publica)
+
+Um arquivo JSON público, em `https://`. O caminho sugerido é o bucket público da news:
+`https://storage.googleapis.com/mk-woow-news-public/catalogo/leia-tambem.json`.
+
+```json
+{
+  "atualizado_em": "2026-12-21",
+  "itens": [
+    {
+      "titulo": "Provador virtual: o que muda na conversão",
+      "url": "https://metakosmos.com.br/blog/provador-virtual",
+      "tipo": "artigo",
+      "temas": ["provador-virtual", "varejo-moda"]
+    },
+    {
+      "titulo": "mKase: Renner",
+      "url": "https://metakosmos.com.br/mkases/renner",
+      "tipo": "mkase",
+      "temas": ["varejo-moda"]
+    }
+  ]
+}
+```
+
+- `titulo` (texto, obrigatório): o que aparece no e-mail, como link.
+- `url` (texto, obrigatório, `https://`): sem UTM; o broker acrescenta. Query que o link já
+  tenha é mantida.
+- `tipo` (obrigatório): `artigo` ou `mkase`.
+- `temas` (lista, obrigatória): slugs **da lista da campanha** (`campanha temas`). Pode ter
+  mais de um. Tema que a campanha não tem é ignorado.
+- `atualizado_em` é opcional e só informativo. Também vale mandar a lista solta (`[...]`), sem
+  o objeto em volta.
+- A ordem importa: dentro de um tema, o broker pega o primeiro item que não saiu nas últimas 7
+  edições. Ponha no topo o que deve sair primeiro.
+- Item fora do contrato é ignorado (os outros valem). Arquivo com mais de 2 MB é recusado.
 
 ## Revisão antes do envio
 Com `schedule auto-send off`, o cron faz pesquisa e geração de manhã, para em `ready` e

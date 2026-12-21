@@ -151,6 +151,8 @@ def render_woow(edition: str, image_url=None, embed_image=False):
     html = template.render(
         content=content,
         temas=temas,
+        # Bloco "Leia também na mK": vem do generate, fora do JSON do Escritor.
+        fechamento=data.get("fechamento"),
         imagem_manchete_url=resolve_image(edition, image_url, embed_image),
         unsubscribe_url=UNSUBSCRIBE_TAG,
     )

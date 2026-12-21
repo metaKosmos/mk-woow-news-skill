@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -550,6 +551,9 @@ def run_stage(edition, stage, payload):
             # território: N", "enviados ao Escritor: N", cada DESCARTADO) não existiam em
             # lugar nenhum: em 02/09 não deu para saber quantos itens o Escritor recebeu no
             # dia em que ele inventou uma notícia.
+            # O catálogo do bloco de fechamento só é baixado aqui, e não no _workdir, que
+            # roda em todo estágio: um envio não pode depender do catálogo estar no ar.
+            _escreve_fechamento(wd, edition, sm)
             print(f"[generate {edition}]\n{_run_script(wd, 'generate_content.py', ['--edition', edition]).strip()}")
             _run_script(wd, "generate_image.py", ["--edition", edition])
             img_ext = next((e for e in ("jpg", "png")
@@ -568,7 +572,17 @@ def run_stage(edition, stage, payload):
             prov = gerado.get("provenance") or {}
             html_url, img_url = _publish_edition_html(sm, wd, edition, "news_auto")
             _persist_content(sm, wd, edition)
-            sm.upsert_edition(edition, {"stage": "ready", "subject": meta.get("subject", ""),
+            fechamento = gerado.get("fechamento")
+            extra = {}
+            if fechamento is not None:
+                extra["fechamento"] = fechamento
+                if not fechamento.get("saiu"):
+                    # Bloco ligado que não saiu fica no health, onde o painel olha. Merge raso,
+                    # como o _record_stage_error, para não apagar o que a pesquisa gravou.
+                    health = dict(sm.get_state(edition).get("health") or {})
+                    health["fechamento"] = fechamento.get("motivo")
+                    extra["health"] = health
+            sm.upsert_edition(edition, {**extra, "stage": "ready", "subject": meta.get("subject", ""),
                                         "image_ready": True, "tokens": usage, "cost": cost,
                                         "preview_url": html_url,
                                         "provenance": prov,
@@ -583,7 +597,8 @@ def run_stage(edition, stage, payload):
                     "subject": meta.get("subject", ""), "cost_brl": round(cost["total_brl"], 4),
                     "itens": prov.get("publicados"),
                     "descartados": [d.get("motivo") for d in prov.get("descartados") or []],
-                    "links_suspeitos": (gerado.get("link_check") or {}).get("suspeitos") or []}
+                    "links_suspeitos": (gerado.get("link_check") or {}).get("suspeitos") or [],
+                    "fechamento": gerado.get("fechamento")}
 
         if stage == "send":
             st = sm.get_state(edition)
@@ -1537,7 +1552,7 @@ def test_sources(payload=None):
 CAMPANHAS_KEY = "campanhas.json"
 _CURADORIA_OPS = ("criar", "janela", "titulo", "bloquear", "liberar", "remover",
                   "fontes", "entrega", "formato", "ativar", "desativar",
-                  "temas", "variedade", "regras")
+                  "temas", "variedade", "regras", "fechamento")
 TITULO_MODOS = ("relatorio", "on", "off")
 
 
@@ -1732,6 +1747,157 @@ def _aplica_op_regras(alvo, payload, email, now):
     else:
         raise EntradaInvalida(f"acao inválida para regras: {acao!r}. Use add, editar ou remover")
     alvo["regras_pontuacao"] = regras
+
+
+# Bloco de fechamento "Leia também na mK" (pedido 2 do Patrick). O link sai de um catálogo
+# JSON público que o time de conteúdo publica; o contrato está na SKILL.md. Desligado por
+# padrão: ligar exige a URL do catálogo.
+FECHAMENTO_PADRAO = {
+    "ligado": False, "titulo": "Leia também na mK", "catalogo_url": "",
+    "utm": ("utm_source=newsletter&utm_medium=email&utm_campaign=woow-daily-drops"
+            "&utm_content={data}"),
+}
+FECHAMENTO_JANELA_EDICOES = 7      # o mesmo link não volta antes de 7 edições
+CATALOGO_TIPOS = ("artigo", "mkase")
+CATALOGO_MAX_BYTES = 2_000_000
+_UTM_RE = re.compile(r"[A-Za-z0-9_.~%{}=&+-]{1,300}")
+
+
+def _fechamento_da_campanha(regra):
+    bloco = (regra or {}).get("fechamento")
+    out = dict(FECHAMENTO_PADRAO)
+    if isinstance(bloco, dict):
+        for k in FECHAMENTO_PADRAO:
+            v = bloco.get(k)
+            if isinstance(v, type(FECHAMENTO_PADRAO[k])):
+                out[k] = v
+        out["por"], out["em"] = bloco.get("por", ""), bloco.get("em", "")
+    return out
+
+
+def _aplica_op_fechamento(alvo, payload, email, now):
+    atual = _fechamento_da_campanha(alvo)
+    mudou = False
+    if payload.get("catalogo_url") is not None:
+        url = payload["catalogo_url"]
+        if not isinstance(url, str) or not re.fullmatch(r"https://[^\s]+", url.strip()):
+            raise EntradaInvalida(f"catalogo_url inválida: {url!r} (precisa ser https://...)")
+        atual["catalogo_url"] = url.strip()
+        mudou = True
+    if payload.get("titulo") is not None:
+        t = payload["titulo"]
+        if not isinstance(t, str) or not t.strip() or len(t.strip()) > 60:
+            raise EntradaInvalida("título do bloco precisa ter de 1 a 60 caracteres")
+        atual["titulo"] = " ".join(t.split())
+        mudou = True
+    if payload.get("utm") is not None:
+        u = payload["utm"]
+        if not isinstance(u, str) or not _UTM_RE.fullmatch(u.strip()):
+            raise EntradaInvalida(
+                f"modelo de UTM inválido: {u!r} (parâmetros de query sem espaço, até 300; "
+                f"{{data}} vira a data da edição)")
+        atual["utm"] = u.strip()
+        mudou = True
+    if payload.get("ligado") is not None:
+        if not isinstance(payload["ligado"], bool):
+            raise EntradaInvalida(f"'ligado' tem que ser true ou false, não {payload['ligado']!r}")
+        atual["ligado"] = payload["ligado"]
+        mudou = True
+    if not mudou:
+        raise EntradaInvalida("informe ao menos um de: ligado, catalogo_url, titulo, utm")
+    if atual["ligado"] and not atual["catalogo_url"]:
+        raise EntradaInvalida("para ligar o bloco, informe antes a URL do catálogo")
+    alvo["fechamento"] = {k: atual[k] for k in FECHAMENTO_PADRAO} | {"por": email, "em": now}
+
+
+def _valida_catalogo(bruto):
+    """Itens do catálogo que cumprem o contrato, e quantos foram descartados. Aceita a lista
+    solta ou {"itens": [...]}. Item fora do contrato sai calado da escolha e conta aqui."""
+    lista = bruto.get("itens") if isinstance(bruto, dict) else bruto
+    if not isinstance(lista, list):
+        return [], 0
+    ok = []
+    for c in lista:
+        if (isinstance(c, dict) and isinstance(c.get("titulo"), str) and c["titulo"].strip()
+                and isinstance(c.get("url"), str) and c["url"].startswith("https://")
+                and c.get("tipo") in CATALOGO_TIPOS and isinstance(c.get("temas"), list)
+                and all(isinstance(t, str) for t in c["temas"])):
+            ok.append({"titulo": c["titulo"].strip(), "tipo": c["tipo"], "url": c["url"],
+                       "temas": [t.strip().lower() for t in c["temas"] if t.strip()]})
+    return ok, len(lista) - len(ok)
+
+
+def _carrega_catalogo(url):
+    """(itens, erro). NUNCA levanta: catálogo fora do ar ou podre faz o bloco não sair, e a
+    edição segue. O motivo vai para o health."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "woow-news-broker"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            corpo = resp.read(CATALOGO_MAX_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] catálogo inacessível ({url}): {exc}")
+        return None, "catalogo_inacessivel"
+    if len(corpo) > CATALOGO_MAX_BYTES:
+        return None, "catalogo_grande_demais"
+    try:
+        doc = json.loads(corpo.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None, "catalogo_ilegivel"
+    itens, descartados = _valida_catalogo(doc)
+    if descartados:
+        print(f"[fechamento] {descartados} item(ns) do catálogo fora do contrato, ignorados")
+    if not itens:
+        return None, "catalogo_vazio"
+    return itens, ""
+
+
+def _links_recentes(sm, slug, ate, n):
+    """URLs (sem UTM) que o bloco já usou nas últimas `n` edições da campanha antes de `ate`,
+    prontas ou enviadas. Lê o estado de cada uma: são no máximo `n` leituras."""
+    linhas = [l for l in (sm.get_queue().get("editions") or [])
+              if (l.get("campanha") or CAMPANHA_PADRAO) == slug
+              and l.get("stage") in ("ready", "sent")
+              and re.fullmatch(r"\d{4}-\d{2}-\d{2}", l.get("date") or "")
+              and l["date"] < ate]
+    linhas.sort(key=lambda l: (l["date"], l.get("edition") or ""))
+    out = []
+    for l in linhas[-n:]:
+        f = sm.get_state(l["edition"]).get("fechamento") or {}
+        if f.get("saiu") and f.get("url_base"):
+            out.append(f["url_base"])
+    return out
+
+
+def _fechamento_da_edicao(edition, sm=None):
+    """O config/fechamento.json do generate. Desligado devolve {"ligado": False} sem baixar
+    nada. NUNCA levanta."""
+    try:
+        sm = sm or _sm()
+        st = sm.get_state(edition)
+        slug, regra, _ = _regra(sm, campanha_da_edicao(st, edition))
+        cfg = _fechamento_da_campanha(regra)
+        if not cfg["ligado"] or not cfg["catalogo_url"]:
+            return {"ligado": False}
+        data = st.get("date") or _resolve_edition_date(edition)
+        itens, erro = _carrega_catalogo(cfg["catalogo_url"])
+        return {"ligado": True, "titulo": cfg["titulo"], "utm": cfg["utm"], "data": data,
+                "catalogo": itens, "erro": erro,
+                "links_recentes": _links_recentes(sm, slug, data, FECHAMENTO_JANELA_EDICOES)}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] não montei o bloco de {edition}: {exc}")
+        return {"ligado": False}
+
+
+def _escreve_fechamento(wd, edition, sm):
+    """Grava o config/fechamento.json. Falha aqui não pode custar a edição: sem o arquivo, o
+    generate lê o bloco como desligado."""
+    try:
+        destino = wd / "config" / "fechamento.json"
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(json.dumps(_fechamento_da_edicao(edition, sm), ensure_ascii=False),
+                           encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fechamento] não gravei o arquivo do bloco de {edition}: {exc}")
 
 
 def _inteiro_na_faixa(campo, bruto, lo, hi):
@@ -2039,6 +2205,8 @@ def set_curadoria(payload):
             _aplica_op_variedade(alvo, payload)
         elif op == "regras":
             _aplica_op_regras(alvo, payload, email, now)
+        elif op == "fechamento":
+            _aplica_op_fechamento(alvo, payload, email, now)
         elif op in ("ativar", "desativar"):
             if op == "desativar" and slug == doc["default"]:
                 # `ativa: false` na padrão também bloquearia `create-campaign` do id nu, que
@@ -2160,6 +2328,7 @@ def get_campanha_status(payload=None, sm=None):
                   for t in _temas_da_campanha(regra)],
         "variedade": _variedade_da_campanha(regra),
         "regras": _regras_da_campanha(regra),
+        "fechamento": _fechamento_da_campanha(regra),
         "memoria": {"links": len(mem.get("links") or []), "edicoes": mem.get("edicoes", 0)},
         "edicoes": {"total": len(edicoes), "ultimas": ultimas,
                     "custo_brl_ultimas": round(custo, 4)},

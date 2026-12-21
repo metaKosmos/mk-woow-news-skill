@@ -210,3 +210,63 @@ def test_regras_remover_sem_confirmar_nao_grava(broker):
 def test_regras_subcomando_ligado():
     a = woow.monta_parser().parse_args(["campanha", "regras", "--add", "x", "--pontos", "-5"])
     assert a.fn is woow.cmd_campanha_regras and a.pontos == -5
+
+
+# ============================================================ fechamento (3/3)
+_F = dict(campanha=None, ligar=False, desligar=False, catalogo=None, titulo=None, utm=None,
+          conferir=False, sim=False)
+URL_CAT = "https://storage.googleapis.com/mk-woow-news-public/catalogo/leia-tambem.json"
+
+
+def _com_fechamento(broker, **kw):
+    broker.respostas["/campanhas/status"] = {**STATUS, "fechamento": {
+        "ligado": False, "titulo": "Leia também na mK", "catalogo_url": "",
+        "utm": "utm_source=newsletter&utm_content={data}", **kw}}
+
+
+def test_fechamento_sem_argumento_mostra(broker):
+    _com_fechamento(broker)
+    out = _roda(woow.cmd_campanha_fechamento, **_F)
+    assert "desligado" in out and "Leia também na mK" in out
+    assert broker.posts() == []
+
+
+def test_fechamento_ligar_com_catalogo(broker):
+    _com_fechamento(broker)
+    _roda(woow.cmd_campanha_fechamento, **{**_F, "ligar": True, "catalogo": URL_CAT})
+    assert broker.posts()[0]["payload"] == {"op": "fechamento", "ligado": True,
+                                            "catalogo_url": URL_CAT}
+
+
+def test_fechamento_ligar_e_desligar_juntos_para(broker):
+    with pytest.raises(SystemExit):
+        _roda(woow.cmd_campanha_fechamento, **{**_F, "ligar": True, "desligar": True})
+
+
+def test_fechamento_sem_confirmar_nao_grava(broker):
+    _com_fechamento(broker)
+    _roda(woow.cmd_campanha_fechamento, entrada="n", **{**_F, "titulo": "Mais da mK"})
+    assert broker.posts() == []
+
+
+def test_conferir_catalogo_aponta_o_que_esta_fora(broker, monkeypatch):
+    import json as _json
+    _com_fechamento(broker, catalogo_url=URL_CAT)
+    cat = {"itens": [
+        {"titulo": "A", "url": "https://metakosmos.com.br/a", "tipo": "artigo",
+         "temas": ["agentic-commerce"]},
+        {"titulo": "B", "url": "https://metakosmos.com.br/b", "tipo": "mkase",
+         "temas": ["tema-que-nao-existe"]},
+        {"titulo": "C", "url": "http://metakosmos.com.br/c", "tipo": "artigo", "temas": []}]}
+    monkeypatch.setattr(woow, "_baixa_json", lambda url: _json.loads(_json.dumps(cat)))
+    out = _roda(woow.cmd_campanha_fechamento, **{**_F, "conferir": True})
+    assert "2 item(ns) válido(s)" in out
+    assert "1 fora do contrato" in out
+    assert "tema-que-nao-existe" in out
+    assert broker.posts() == []
+
+
+def test_fechamento_subcomando_ligado():
+    a = woow.monta_parser().parse_args(["campanha", "fechamento", "--ligar",
+                                        "--catalogo", URL_CAT])
+    assert a.fn is woow.cmd_campanha_fechamento and a.ligar is True
