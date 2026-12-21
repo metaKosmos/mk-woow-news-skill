@@ -39,8 +39,9 @@ Uso:
   python scripts/woow.py campanha variedade [--max-por-edicao 2] [--janela 7] [--limite 2] [--penalidade 15]
   python scripts/woow.py campanha regras [--add "texto" --pontos 10 | --editar r1 [--texto] [--pontos] | --remover r1]
   python scripts/woow.py campanha fechamento [--ligar|--desligar] [--catalogo URL] [--titulo "..."] [--utm "..."] [--conferir]
+  python scripts/woow.py campanha fechamento --subir-catalogo catalogo.json [--campanha X]
 """
-import argparse, re, sys
+import argparse, json, re, sys
 from collections import Counter
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1419,10 +1420,43 @@ def _confere_catalogo(url, temas_campanha):
             print(f"    {t} ({q} item(ns))")
 
 
+def _sobe_catalogo(a):
+    """Publica o catálogo do bloco a partir de um arquivo local (PROD-4453). Quem opera não tem
+    acesso ao bucket: o broker confere o arquivo e grava. Publicar não liga o bloco."""
+    if a.catalogo or a.titulo or a.utm or a.ligar or a.desligar or a.conferir:
+        sys.exit("--subir-catalogo vai sozinho. Depois de subir, ligue com: "
+                 "campanha fechamento --ligar")
+    caminho = Path(a.subir_catalogo).expanduser()
+    try:
+        catalogo = json.loads(caminho.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        sys.exit(f"Não achei o arquivo {caminho}.")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        sys.exit(f"Não consegui ler {caminho} como JSON: {e}")
+    lista = catalogo.get("itens") if isinstance(catalogo, dict) else catalogo
+    n = len(lista) if isinstance(lista, list) else 0
+    print(f"Catálogo {caminho.name}: {n} item(ns). O broker confere cada um antes de publicar;")
+    print("se algum estiver fora do formato, nada é publicado e ele diz qual.")
+    if not _confirma_mudanca(a, "Publicar?"):
+        return
+    r = bc.subir_catalogo(catalogo, campanha=a.campanha)
+    print(f"\nPublicado: {r.get('itens')} item(ns) em {r.get('url')}")
+    print(f"A campanha {r.get('campanha')} passou a usar este catálogo.")
+    if r.get("temas_fora_da_campanha"):
+        print("Temas do catálogo que a campanha não tem (esses links nunca saem): "
+              + ", ".join(r["temas_fora_da_campanha"]))
+    if r.get("temas_sem_link"):
+        print("Temas da campanha sem link no catálogo: " + ", ".join(r["temas_sem_link"]))
+    if not r.get("ligado"):
+        print("\nO bloco continua desligado. Para ligar: campanha fechamento --ligar")
+
+
 def cmd_campanha_fechamento(a):
     """Bloco "Leia também na mK": liga, desliga, aponta o catálogo, título e UTM."""
     if a.ligar and a.desligar:
         sys.exit("Use --ligar OU --desligar, não os dois.")
+    if getattr(a, "subir_catalogo", None):
+        return _sobe_catalogo(a)
     st = bc.get_campanha_status(a.campanha)
     f = st.get("fechamento") or {}
     print(f"Bloco de fechamento da campanha {st.get('campanha') or a.campanha or CAMPANHA_PADRAO}:")
@@ -1631,6 +1665,8 @@ def monta_parser():
     mfe.add_argument("--utm", default=None, help="parâmetros de UTM; {data} vira a data")
     mfe.add_argument("--conferir", action="store_true",
                      help="baixa o catálogo e mostra o que está fora do contrato")
+    mfe.add_argument("--subir-catalogo", default=None, metavar="ARQUIVO",
+                     help="publica o catálogo a partir de um JSON local")
     mfe.add_argument("--sim", action="store_true", help="grava sem perguntar")
     mfe.set_defaults(fn=cmd_campanha_fechamento)
 

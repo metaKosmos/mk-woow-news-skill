@@ -1926,6 +1926,75 @@ def _carrega_catalogo(url):
     return itens, ""
 
 
+def _confere_catalogo_estrito(bruto):
+    """Itens normalizados, ou EntradaInvalida dizendo o primeiro item fora do contrato. Na
+    subida, ao contrário da leitura no generate, nenhum item sai calado: o operador precisa
+    saber que a lista publicada é exatamente a que ele mandou."""
+    lista = bruto.get("itens") if isinstance(bruto, dict) else bruto
+    if not isinstance(lista, list):
+        raise EntradaInvalida('o catálogo precisa ser uma lista de itens ou {"itens": [...]}')
+    if not lista:
+        raise EntradaInvalida("o catálogo está vazio")
+    for n, c in enumerate(lista, 1):
+        if not isinstance(c, dict):
+            raise EntradaInvalida(f"item {n}: precisa ser um objeto com titulo, url, tipo e temas")
+        if not isinstance(c.get("titulo"), str) or not c["titulo"].strip():
+            raise EntradaInvalida(f"item {n}: titulo vazio ou ausente")
+        if not isinstance(c.get("url"), str) or not re.fullmatch(r"https://\S+", c["url"]):
+            raise EntradaInvalida(f"item {n}: url precisa começar com https://, sem espaço")
+        if c.get("tipo") not in CATALOGO_TIPOS:
+            raise EntradaInvalida(f"item {n}: tipo {c.get('tipo')!r} inválido, use "
+                                  f"{' ou '.join(sorted(CATALOGO_TIPOS))}")
+        temas = c.get("temas")
+        if not isinstance(temas, list) or not temas \
+                or not all(isinstance(t, str) and t.strip() for t in temas):
+            raise EntradaInvalida(f"item {n}: temas precisa ser uma lista com ao menos um tema")
+    itens, _ = _valida_catalogo(lista)
+    return itens
+
+
+def _grava_publico(chave, corpo, content_type, cache_control):
+    """Grava um objeto no bucket público com a conta do broker. Ponto único, trocável no teste."""
+    from google.cloud import storage
+    blob = storage.Client().bucket(PUBLIC_BUCKET).blob(chave)
+    blob.cache_control = cache_control
+    blob.upload_from_string(corpo, content_type=content_type)
+
+
+def subir_catalogo(payload):
+    """Publica o catálogo do bloco "Leia também na mK" que o operador mandou (PROD-4453) em
+    catalogo/<campanha>.json e aponta a campanha para ele. Quem opera a News não tem papel no
+    GCP; o broker grava. Não liga o bloco: ligar continua sendo `op: fechamento`."""
+    payload = payload or {}
+    email = payload.get("_email", "")
+    sm = _sm()
+    doc = get_curadoria(sm)
+    slug = _valida_slug(payload["campanha"]) if payload.get("campanha") is not None \
+        else doc["default"]
+    if slug not in doc["campanhas"]:
+        raise EntradaInvalida(f"campanha não encontrada: {slug!r}. Rode: curadoria list")
+    itens = _confere_catalogo_estrito(payload.get("catalogo"))
+    agora = datetime.now(BRT).isoformat(timespec="seconds")
+    # Sem o e-mail de quem subiu: o arquivo é público. O autor fica no `fechamento.por` da
+    # campanha, que é privado.
+    corpo = json.dumps({"itens": itens, "atualizado_em": agora},
+                       ensure_ascii=False, indent=2)
+    if len(corpo.encode("utf-8")) > CATALOGO_MAX_BYTES:
+        raise EntradaInvalida(f"catálogo grande demais: o limite é {CATALOGO_MAX_BYTES} bytes")
+    chave = f"catalogo/{slug}.json"
+    # Grava antes de apontar: se o bucket recusar, a campanha fica como estava.
+    _grava_publico(chave, corpo, "application/json; charset=utf-8", "no-cache, max-age=0")
+    url = f"https://storage.googleapis.com/{PUBLIC_BUCKET}/{chave}"
+    set_curadoria({"op": "fechamento", "campanha": slug, "catalogo_url": url, "_email": email})
+    temas_cat = sorted({t for i in itens for t in i["temas"]})
+    temas_camp = [t["slug"] for t in _temas_da_campanha(get_curadoria(sm)["campanhas"][slug])]
+    return {"campanha": slug, "url": url, "itens": len(itens),
+            "temas_fora_da_campanha": [t for t in temas_cat if t not in temas_camp]
+            if temas_camp else [],
+            "temas_sem_link": [t for t in temas_camp if t not in temas_cat],
+            "ligado": _fechamento_da_campanha(get_curadoria(sm)["campanhas"][slug])["ligado"]}
+
+
 def _links_recentes(sm, slug, ate, n):
     """URLs (sem UTM) que o bloco já usou nas últimas `n` edições da campanha antes de `ate`,
     prontas ou enviadas. Lê o estado de cada uma: são no máximo `n` leituras."""

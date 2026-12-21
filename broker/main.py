@@ -29,6 +29,7 @@ Rotas:
   POST /campanhas/set operador — edita a campanha (as ops de _CURADORIA_OPS)
   GET  /campanhas/status operador — raio-X de UMA campanha (?campanha=<slug>)
   GET  /campanhas/temas  operador — temas por semana, com percentual (?campanha=&semanas=)
+  POST /campanhas/catalogo operador — publica o catálogo do bloco Leia também na mK
   GET  /curadoria     operador — alias de /campanhas (nome da v1.7.0, segue respondendo)
   POST /curadoria/set operador — alias de /campanhas/set
   GET  /publicados    operador — o que já foi enviado numa campanha (a memória da trava)
@@ -254,6 +255,8 @@ def _handlers():
                 return jj(orchestrator.get_campanha_status(request.args.to_dict()))
             if path == "/campanhas/temas" and method == "GET":
                 return jj(orchestrator.get_temas_report(request.args.to_dict()))
+            if path == "/campanhas/catalogo" and method == "POST":
+                return jj(orchestrator.subir_catalogo({**payload, "_email": email}))
             if path == "/publicados" and method == "GET":
                 return jj(orchestrator.get_publicados_report(request.args.to_dict()))
             if path == "/admin/publicados/rebuild" and method == "POST":
