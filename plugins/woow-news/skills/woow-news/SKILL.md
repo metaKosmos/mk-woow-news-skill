@@ -272,6 +272,11 @@ não tem como casar, e o motivo fica registrado como `edicao_sem_tema`.
 
 Comandos (mostram o estado atual e pedem confirmação; `--sim` grava sem perguntar):
 - `campanha fechamento` — como está: ligado ou não, título, catálogo e UTM.
+- `campanha fechamento --subir-catalogo catalogo.json` (v1.10.0) — publica o catálogo a partir
+  de um arquivo local, sem acesso ao GCP: o broker confere item por item e grava em
+  `catalogo/<campanha>.json` no bucket público, e a campanha passa a usar esse arquivo. Item
+  fora do contrato recusa o arquivo inteiro e a resposta diz qual item e por quê. Publicar não
+  liga o bloco. Para atualizar a lista, suba o arquivo de novo.
 - `campanha fechamento --catalogo <URL> --ligar` — aponta o catálogo e liga. Ligar sem
   catálogo é recusado.
 - `campanha fechamento --desligar` — tira o bloco das próximas edições.
@@ -289,8 +294,10 @@ derruba a edição**: ela sai sem o bloco.
 
 ### Contrato do catálogo (o JSON que o time de conteúdo publica)
 
-Um arquivo JSON público, em `https://`. O caminho sugerido é o bucket público da news:
-`https://storage.googleapis.com/mk-woow-news-public/catalogo/leia-tambem.json`.
+O jeito mais simples de publicar é `campanha fechamento --subir-catalogo`, que grava em
+`https://storage.googleapis.com/mk-woow-news-public/catalogo/<campanha>.json`. Qualquer outro
+JSON público em `https://` também serve, apontado com `--catalogo <URL>`. Na subida, todo item
+precisa ter ao menos um tema.
 
 ```json
 {
